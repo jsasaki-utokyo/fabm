@@ -48,6 +48,24 @@
    ! Bio model info
    integer  :: ode_method
    logical  :: repair_state
+   ! --- Adaptive step halving (jsasaki 2026-08-20) --------------------------
+   ! A state variable that decays towards zero is overshot by any EXPLICIT
+   ! scheme by O(dt), so a run that genuinely reaches anoxia can never complete
+   ! under repair_state=.false. -- and completing it under repair_state=.true.
+   ! means clipping, which CREATES mass silently. Neither is acceptable.
+   !
+   ! The fix does not trade accuracy for positivity: keep the high-order
+   ! explicit scheme, and where a step would take a state negative, restore the
+   ! state and take two steps of dt/2 instead, recursively. Since the state is
+   ! strictly positive before the step and the derivative is finite, some
+   ! sufficiently small step always keeps it positive, so the recursion
+   ! terminates. The cost is paid only at the rare critical step; the smooth
+   ! majority of the integration runs at the full step and full order.
+   logical  :: adaptive_dt          ! enable the halving retry
+   real(rk) :: min_dt_fraction      ! smallest allowed dt, as a fraction of dt
+   integer  :: n_substep_events     ! how often the retry fired
+   integer  :: max_substep_depth    ! deepest recursion reached
+   real(rk) :: smallest_dt_used
    integer  :: swr_method
    logical  :: albedo_correction
    real(rk) :: cloud
@@ -184,7 +202,8 @@
    logical                   :: file_exists
    integer                   :: ios
 
-   namelist /model_setup/ title,start,stop,dt,ode_method,repair_state,model_type
+   namelist /model_setup/ title,start,stop,dt,ode_method,repair_state,model_type, &
+                          adaptive_dt,min_dt_fraction
    namelist /environment/ env_file,swr_method,albedo_correction, &
                           latitude,longitude,cloud,par_fraction, &
                           depth,par_background_extinction,apply_self_shading
@@ -223,6 +242,8 @@
    dt = 0.0_rk
    ode_method = 1
    repair_state = .false.
+   adaptive_dt = .true.        ! on by default: it is strictly safer than either alternative
+   min_dt_fraction = 1.0e-6_rk ! 1e-6 * dt; below this the run fails loudly rather than clipping
    read(namlst,nml=model_setup,iostat=ios)
    if (ios/=0) call fatal_error('init_run','I could not read the "model_setup" namelist from '//trim(run_nml_file)//'.')
 
@@ -684,6 +705,9 @@
 !-----------------------------------------------------------------------
 !BOC
    LEVEL1 'time_loop'
+   n_substep_events = 0
+   max_substep_depth = 0
+   smallest_dt_used = timestep
 
    progress = (MaxN-MinN+1)/10
    k = 0
@@ -697,24 +721,24 @@
       call update_environment(itime)
       call update_light()
 
-      ! Integrate one time step
-      call ode_solver(ode_method,size(cc),timestep,cc,get_rhs,get_ppdd)
+      ! Integrate one time step. With adaptive_dt the step is retried at dt/2
+      ! (recursively) if it would take a state negative, so the high-order
+      ! scheme is kept everywhere and nothing is ever clipped.
+      if (adaptive_dt) then
+         call integrate_step(timestep, 0)
+      else
+         call ode_solver(ode_method,size(cc),timestep,cc,get_rhs,get_ppdd)
+         call relink_state()
+         call model%check_interior_state(repair_state,valid_state)
+         if (valid_state .or. repair_state) call model%check_bottom_state(repair_state,valid_state)
+         if (valid_state .or. repair_state) call model%check_surface_state(repair_state,valid_state)
+         if (.not. (valid_state .or. repair_state)) &
+            call fatal_error('time_loop','State variable values are invalid and repair is not allowed. &
+               &Set adaptive_dt=.true. to retry the step at dt/2 instead (keeps the scheme''s order and &
+               &creates no mass), or repair_state=.true. to clip -- but clipping INVENTS matter and must &
+               &be justified by a conservation check.')
+      end if
       call get_rhs(.false.,size(cc),cc,current_rhs)
-
-      ! ODE solver may have redirected the current state to an array with intermediate values.
-      ! Reset to global array.
-      call model%link_all_interior_state_data(cc(1:n_int))
-      call model%link_all_bottom_state_data  (cc(n_int+1:n_int+n_bt))
-      call model%link_all_surface_state_data (cc(n_int+n_bt+1:n_int+n_sf+n_bt))
-
-      ! Verify whether the model state is still valid (clip if needed and allowed)
-      call model%check_interior_state(repair_state,valid_state)
-      if (valid_state .or. repair_state) call model%check_bottom_state(repair_state,valid_state)
-      if (valid_state .or. repair_state) call model%check_surface_state(repair_state,valid_state)
-      if (.not. (valid_state .or. repair_state)) &
-         call fatal_error('time_loop','State variable values are invalid and repair is not allowed. &
-            &This may be fixed by setting repair_state=.true. (clip state to nearest valid value), &
-            &but this should be used with caution. Try and decrease the time step (dt) first - and see if that helps.')
 
       if (compute_conserved_quantities) then
          call get_conserved_quantities(int_change_in_totals)
@@ -726,8 +750,90 @@
    end do
    STDERR LINE
 
+   ! Report the retry statistics ALWAYS, including when they are zero. A
+   ! substepping mechanism that is silent when it never fires is
+   ! indistinguishable from one that is silent because it is broken.
+   if (adaptive_dt) then
+      LEVEL1 'adaptive dt: substepped steps =', n_substep_events, &
+             ' of', MaxN-MinN+1
+      LEVEL1 'adaptive dt: deepest halving =', max_substep_depth, &
+             ' smallest dt used =', smallest_dt_used, ' s'
+   end if
+
    end subroutine time_loop
 !EOC
+
+   subroutine relink_state()
+      ! The ODE solver may have redirected the state to an array of
+      ! intermediate values; point the model back at the global array.
+      call model%link_all_interior_state_data(cc(1:n_int))
+      call model%link_all_bottom_state_data  (cc(n_int+1:n_int+n_bt))
+      call model%link_all_surface_state_data (cc(n_int+n_bt+1:n_int+n_sf+n_bt))
+   end subroutine relink_state
+
+   logical function state_is_valid()
+      ! Validity WITHOUT repair: this asks whether the step was admissible,
+      ! it must never modify the state.
+      logical :: ok
+      call model%check_interior_state(.false.,ok)
+      state_is_valid = ok
+      if (ok) then
+         call model%check_bottom_state(.false.,ok)
+         state_is_valid = ok
+      end if
+      if (ok) then
+         call model%check_surface_state(.false.,ok)
+         state_is_valid = ok
+      end if
+   end function state_is_valid
+
+   recursive subroutine integrate_step(h, depth)
+      ! Advance by h, halving on failure.
+      !
+      ! A state c > 0 with finite derivative f(c) < 0 satisfies
+      ! c + h*f(c) > 0 for any h < c/|f(c)|, so a sufficiently small step
+      ! always keeps it positive and the recursion terminates. It cannot
+      ! terminate only if a state is already exactly zero with a strictly
+      ! negative derivative -- which means a sink that does not vanish with
+      ! its own substrate, i.e. a defect in the biogeochemical model rather
+      ! than in the integration. That case hits min_dt and fails loudly,
+      ! which is the correct outcome: it is not something to clip away.
+      real(rk), intent(in) :: h
+      integer,  intent(in) :: depth
+      real(rk), allocatable :: cc_saved(:)
+      character(len=32) :: hstr
+
+      allocate(cc_saved(size(cc)))
+      cc_saved = cc
+
+      call ode_solver(ode_method,size(cc),h,cc,get_rhs,get_ppdd)
+      call relink_state()
+
+      if (state_is_valid()) then
+         if (h < smallest_dt_used) smallest_dt_used = h
+         if (depth > max_substep_depth) max_substep_depth = depth
+         deallocate(cc_saved)
+         return
+      end if
+
+      ! Reject the step: restore and try two half steps.
+      cc = cc_saved
+      call relink_state()
+      deallocate(cc_saved)
+
+      if (h*0.5_rk < timestep*min_dt_fraction) then
+         write (hstr,'(g0)') h
+         call fatal_error('integrate_step','no admissible step exists at dt='//trim(hstr)// &
+            ' s: halving reached min_dt_fraction and the state is STILL invalid. A state must be &
+            &sitting at exactly zero with a strictly negative derivative, which means a sink that &
+            &does not vanish with its own substrate. Fix the rate law -- do not clip it.')
+      end if
+
+      if (depth == 0) n_substep_events = n_substep_events + 1
+      call integrate_step(h*0.5_rk, depth+1)
+      call integrate_step(h*0.5_rk, depth+1)
+   end subroutine integrate_step
+
 
    subroutine get_conserved_quantities(depth_int_totals)
       real(rk), intent(inout) :: depth_int_totals(size(model%conserved_quantities))
