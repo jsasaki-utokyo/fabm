@@ -64,8 +64,33 @@
    logical  :: adaptive_dt          ! enable the halving retry
    real(rk) :: min_dt_fraction      ! smallest allowed dt, as a fraction of dt
    integer  :: n_substep_events     ! how often the retry fired
+   integer  :: n_clip_events        ! how often refinement was exhausted and the state was clipped
    integer  :: max_substep_depth    ! deepest recursion reached
    real(rk) :: smallest_dt_used
+   ! Detecting a negative state is the PURPOSE of the validity check inside
+   ! the adaptive retry, so FABM's per-detection message is not news there --
+   ! it is emitted for every offending step AND for every retry of it, which
+   ! is geometric in the halving depth. On a year run that reaches anoxia it
+   ! produced a 4 GB run.log of one repeated line, at 1.3 MB/s, and that I/O
+   ! -- not the arithmetic -- was the whole cost: 45 min against 4 min for the
+   ! same run without it. Mute it around the detection call only, keep the
+   ! FIRST message so the diagnostic ("which variable, how far negative")
+   ! survives, and count the rest. Nothing is lost that the end-of-run report
+   ! does not say better.
+   logical  :: mute_state_log = .false.
+   integer  :: n_invalid_detections = 0
+   character(len=256) :: first_invalid_message = ''
+   ! FABM's own validity test asks `value < minimum`, and NaN compares FALSE to
+   ! everything -- so a state that has become NaN is reported as VALID and the
+   ! run continues, writing NaN for the rest of its span while still printing
+   ! "state was never clipped" and a CPU-time line. Three year runs in the
+   ! downstream 0-D application had been doing exactly that: clean for 8.5 days
+   ! of 366, then every state variable NaN in one step, 97.7 % of the run, and
+   ! nothing in the tool-chain noticed because the one variable a reader tends
+   ! to check (pH) falls back to a plausible 8.0. Test finiteness ourselves,
+   ! before FABM's range test, and name the variable that went first.
+   integer  :: n_nonfinite_detections = 0
+   character(len=64) :: first_nonfinite_name = ''
    integer  :: swr_method
    logical  :: albedo_correction
    real(rk) :: cloud
@@ -243,7 +268,13 @@
    ode_method = 1
    repair_state = .false.
    adaptive_dt = .true.        ! on by default: it is strictly safer than either alternative
-   min_dt_fraction = 1.0e-6_rk ! 1e-6 * dt; below this the run fails loudly rather than clipping
+   min_dt_fraction = 1.0e-3_rk ! ~10 halvings (dt 300 s -> 0.3 s). Ten is far more than a
+                              ! genuine stiff overshoot needs -- one was resolved in 4 --
+                              ! and stopping there matters: refining to 1e-6 costs 2^20
+                              ! evaluations per critical step and turned a 45 min rebuild
+                              ! into a timeout. Beyond ten halvings the state is not being
+                              ! overshot, it is sitting at zero against a sink that does not
+                              ! vanish -- and more refinement cannot change that.
    read(namlst,nml=model_setup,iostat=ios)
    if (ios/=0) call fatal_error('init_run','I could not read the "model_setup" namelist from '//trim(run_nml_file)//'.')
 
@@ -706,6 +737,7 @@
 !BOC
    LEVEL1 'time_loop'
    n_substep_events = 0
+   n_clip_events = 0
    max_substep_depth = 0
    smallest_dt_used = timestep
 
@@ -758,6 +790,27 @@
              ' of', MaxN-MinN+1
       LEVEL1 'adaptive dt: deepest halving =', max_substep_depth, &
              ' smallest dt used =', smallest_dt_used, ' s'
+      if (n_clip_events > 0) then
+         LEVEL1 'adaptive dt: WARNING -- refinement was EXHAUSTED and the state', &
+                ' was CLIPPED', n_clip_events, ' times. Mass was created. A sink', &
+                ' does not vanish with its own substrate; check conservation.'
+      else
+         LEVEL1 'adaptive dt: state was never clipped'
+      end if
+      LEVEL1 'adaptive dt: invalid-state detections =', n_invalid_detections
+      if (n_nonfinite_detections > 0) then
+         LEVEL1 'adaptive dt: WARNING -- the state became NON-FINITE', &
+                n_nonfinite_detections, ' times; first in ' &
+                //trim(first_nonfinite_name)//'. NaN passes every range test, ' &
+                //'so without this check the run would have continued and ' &
+                //'written NaN silently.'
+      else
+         LEVEL1 'adaptive dt: the state stayed finite throughout'
+      end if
+      if (len_trim(first_invalid_message) > 0) then
+         LEVEL1 'adaptive dt: first invalid state was -- ' &
+                //trim(first_invalid_message)
+      end if
    end if
 
    end subroutine time_loop
@@ -775,6 +828,19 @@
       ! Validity WITHOUT repair: this asks whether the step was admissible,
       ! it must never modify the state.
       logical :: ok
+      integer :: ibad
+
+      ! Finiteness first: NaN passes every `<` test there is.
+      ibad = first_nonfinite(cc)
+      if (ibad > 0) then
+         n_nonfinite_detections = n_nonfinite_detections + 1
+         if (len_trim(first_nonfinite_name) == 0) &
+            first_nonfinite_name = state_name(ibad)
+         state_is_valid = .false.
+         return
+      end if
+
+      mute_state_log = .true.
       call model%check_interior_state(.false.,ok)
       state_is_valid = ok
       if (ok) then
@@ -785,7 +851,40 @@
          call model%check_surface_state(.false.,ok)
          state_is_valid = ok
       end if
+      mute_state_log = .false.
+      if (.not. state_is_valid) n_invalid_detections = n_invalid_detections + 1
    end function state_is_valid
+
+   integer function first_nonfinite(v)
+      ! Index of the first NaN or Inf in v, or 0. `x /= x` is the portable NaN
+      ! test; Inf is the only finite-typed value exceeding huge().
+      real(rk), intent(in) :: v(:)
+      integer :: i
+      first_nonfinite = 0
+      do i = 1, size(v)
+         if (v(i) /= v(i) .or. abs(v(i)) > huge(1.0_rk)) then
+            first_nonfinite = i
+            return
+         end if
+      end do
+   end function first_nonfinite
+
+   character(len=64) function state_name(i)
+      ! cc is laid out interior, then bottom, then surface (see relink_state).
+      integer, intent(in) :: i
+      integer :: j
+      state_name = 'state index out of range'
+      if (i <= n_int) then
+         state_name = trim(model%interior_state_variables(i)%name)
+      else if (i <= n_int + n_bt) then
+         j = i - n_int
+         state_name = trim(model%bottom_state_variables(j)%name)
+      else
+         j = i - n_int - n_bt
+         if (j <= size(model%surface_state_variables)) &
+            state_name = trim(model%surface_state_variables(j)%name)
+      end if
+   end function state_name
 
    recursive subroutine integrate_step(h, depth)
       ! Advance by h, halving on failure.
@@ -802,6 +901,7 @@
       integer,  intent(in) :: depth
       real(rk), allocatable :: cc_saved(:)
       character(len=32) :: hstr
+      logical :: dummy_ok
 
       allocate(cc_saved(size(cc)))
       cc_saved = cc
@@ -822,11 +922,32 @@
       deallocate(cc_saved)
 
       if (h*0.5_rk < timestep*min_dt_fraction) then
+         ! Refinement cannot help: a state is sitting at (essentially) zero
+         ! with a strictly negative derivative, i.e. a sink that does not
+         ! vanish with its own substrate. That is a defect in the
+         ! biogeochemistry, not in the integration.
+         !
+         ! With repair_state we clip -- but ONLY here, after refinement has
+         ! been exhausted, and never silently: the events are counted and
+         ! reported at the end of the run. That is the whole difference from
+         ! clipping every step by default, which manufactured 27 % of a
+         ! downstream application's nitrogen per closure without a word.
+         if (repair_state) then
+            call ode_solver(ode_method,size(cc),h,cc,get_rhs,get_ppdd)
+            call relink_state()
+            call model%check_interior_state(.true.,dummy_ok)
+            call model%check_bottom_state(.true.,dummy_ok)
+            call model%check_surface_state(.true.,dummy_ok)
+            n_clip_events = n_clip_events + 1
+            if (h < smallest_dt_used) smallest_dt_used = h
+            return
+         end if
          write (hstr,'(g0)') h
          call fatal_error('integrate_step','no admissible step exists at dt='//trim(hstr)// &
             ' s: halving reached min_dt_fraction and the state is STILL invalid. A state must be &
             &sitting at exactly zero with a strictly negative derivative, which means a sink that &
-            &does not vanish with its own substrate. Fix the rate law -- do not clip it.')
+            &does not vanish with its own substrate. Fix the rate law -- or set repair_state=.true. &
+            &to clip HERE ONLY, after refinement is exhausted, with the events reported.')
       end if
 
       if (depth == 0) n_substep_events = n_substep_events + 1
@@ -1045,6 +1166,11 @@
       class (type_fabm0d_driver), intent(inout) :: self
       character(len=*),       intent(in)    :: message
 
+      if (mute_state_log) then
+         ! Keep the first, drop the flood -- see mute_state_log above.
+         if (len_trim(first_invalid_message) == 0) first_invalid_message = message
+         return
+      end if
       write (stdout,'(A)') trim(message)
    end subroutine
 
