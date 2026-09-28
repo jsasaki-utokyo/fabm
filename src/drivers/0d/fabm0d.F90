@@ -752,6 +752,10 @@
       ! Update time and all time-dependent inputs.
       call update_environment(itime)
       call update_light()
+      ! The RK4 first stage reads current_rhs (get_rhs(first=.true.)): evaluate it at THIS step's forcing and state.
+      ! It was the derivative computed after the previous step, i.e. with the previous step's forcing (MUSE review
+      ! M2-C r6 #1; owner decision 2026-09-28: fixed here and in MUSE's port together).
+      call get_rhs(.false.,size(cc),cc,current_rhs)
 
       ! Integrate one time step. With adaptive_dt the step is retried at dt/2
       ! (recursively) if it would take a state negative, so the high-order
@@ -913,6 +917,9 @@
          if (h < smallest_dt_used) smallest_dt_used = h
          if (depth > max_substep_depth) max_substep_depth = depth
          deallocate(cc_saved)
+         ! the next sub-step starts from THIS state: refresh the first-stage derivative (the stale-derivative defect
+         ! after a halved step, nippon-steel docs/130 s13 item 3)
+         if (depth > 0) call get_rhs(.false.,size(cc),cc,current_rhs)
          return
       end if
 
@@ -940,6 +947,7 @@
             call model%check_surface_state(.true.,dummy_ok)
             n_clip_events = n_clip_events + 1
             if (h < smallest_dt_used) smallest_dt_used = h
+            if (depth > 0) call get_rhs(.false.,size(cc),cc,current_rhs)   ! the repaired state starts the next sub-step
             return
          end if
          write (hstr,'(g0)') h
