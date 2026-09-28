@@ -744,7 +744,7 @@
    max_substep_depth = 0
    smallest_dt_used = timestep
 
-   progress = (MaxN-MinN+1)/10
+   progress = max(1, (MaxN-MinN+1)/10)          ! runs of fewer than 10 steps divided by zero (MUSE review M2-C r8 #9)
    k = 0
    do itime=MinN,MaxN
       if(mod(itime,progress) == 0 .or. itime == MinN) then
