@@ -277,6 +277,9 @@
                               ! vanish -- and more refinement cannot change that.
    read(namlst,nml=model_setup,iostat=ios)
    if (ios/=0) call fatal_error('init_run','I could not read the "model_setup" namelist from '//trim(run_nml_file)//'.')
+   ! a finite fraction in (0, 1): zero, negative or NaN never stopped the halving recursion (MUSE review M2-C r7 #3)
+   if (.not. (min_dt_fraction > 0.0_rk .and. min_dt_fraction < 1.0_rk)) &
+      call fatal_error('init_run','min_dt_fraction must lie in (0, 1).')
 
    ! Read environment namelist
    env_file = ''
@@ -773,7 +776,14 @@
                &Set adaptive_dt=.true. to retry the step at dt/2 instead (keeps the scheme''s order and &
                &creates no mass), or repair_state=.true. to clip -- but clipping INVENTS matter and must &
                &be justified by a conservation check.')
+         ! a repaired state must be valid WITHOUT further repair (the flags describe the state before repair)
+         if (repair_state) then
+            if (.not. state_is_valid()) call fatal_error('time_loop','the repaired state is still invalid')
+         end if
       end if
+      ! every integration path ends with a finite state: NaN passes FABM's range tests (MUSE review M2-C r7 #2)
+      if (first_nonfinite(cc) /= 0) &
+         call fatal_error('time_loop','a state variable became NaN or Inf: '//trim(state_name(first_nonfinite(cc))))
       call get_rhs(.false.,size(cc),cc,current_rhs)
 
       if (compute_conserved_quantities) then
@@ -928,7 +938,8 @@
       call relink_state()
       deallocate(cc_saved)
 
-      if (h*0.5_rk < timestep*min_dt_fraction) then
+      ! also stop when halving can no longer shrink h (a subnormal fraction made the threshold 0; MUSE review r7 #3)
+      if (h*0.5_rk < timestep*min_dt_fraction .or. .not. (h*0.5_rk > 0.0_rk .and. h*0.5_rk < h)) then
          ! Refinement cannot help: a state is sitting at (essentially) zero
          ! with a strictly negative derivative, i.e. a sink that does not
          ! vanish with its own substrate. That is a defect in the
@@ -947,6 +958,8 @@
             call model%check_surface_state(.true.,dummy_ok)
             n_clip_events = n_clip_events + 1
             if (h < smallest_dt_used) smallest_dt_used = h
+            ! the repaired state must now be valid without further repair (MUSE review M2-C r7 #2)
+            if (.not. state_is_valid()) call fatal_error('integrate_step','the repaired state is still invalid')
             if (depth > 0) call get_rhs(.false.,size(cc),cc,current_rhs)   ! the repaired state starts the next sub-step
             return
          end if
