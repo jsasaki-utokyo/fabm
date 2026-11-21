@@ -17,7 +17,7 @@
 module box_fabm
 
    use fabm
-   use fabm_types, only: output_none
+   use fabm_types, only: output_none, type_model_list_node
    use box_shared
 
    implicit none
@@ -39,6 +39,8 @@ module box_fabm
    character(len=64), allocatable :: cq_names(:), cq_units(:)
    real(rk), target :: yearday = 0.0_rk, days_in_year = 365.0_rk, calendar_year = 1970.0_rk
    real(rk) :: t_model = 0.0_rk
+   real(rk) :: t_step = 0.0_rk
+   integer(kind=8), public :: n_rhs_evals = 0
    integer :: ode = 1
    logical :: adaptive = .true., repair = .false.
    real(rk) :: dt_nominal = 600.0_rk, min_fraction = 1.0e-6_rk
@@ -187,7 +189,35 @@ contains
 
       ! report the module time-scales: the host never rescales rates (the 86400x unit defect class, review 6)
       call logmsg('FABM rates are per second; the host integrates them with dt in seconds (no per-day scaling).')
+      call report_module_time_units()
    end subroutine init_fabm
+
+   subroutine report_module_time_units()
+      ! the time unit (self%dt) each model instance declares its rates in; FABM converts them to per second.
+      ! Printed so that a module whose rates are declared per day without setting dt (the 86400x defect class of
+      ! ERSEM dom_decay/pom_decay before rates_per_day) is visible at start-up.
+      type (type_model_list_node), pointer :: node
+      integer :: nday, nsec
+      character(len=1024) :: others
+      character(len=256) :: line
+      nday = 0; nsec = 0; others = ''
+      node => model%root%children%first
+      do while (associated(node))
+         if (node%model%dt == 86400.0_rk) then
+            nday = nday + 1
+         else if (node%model%dt == 1.0_rk) then
+            nsec = nsec + 1
+            if (len_trim(others) < 900) others = trim(others)//' '//trim(node%model%name)
+         else
+            write (line, '(a,a,g0,a)') trim(node%model%name), '(dt=', node%model%dt, ')'
+            if (len_trim(others) < 900) others = trim(others)//' '//trim(line)
+         end if
+         node => node%next
+      end do
+      write (line, '(a,i0,a,i0,a)') 'model time units: ', nday, ' instances per day (dt = 86400 s), ', nsec, &
+         ' per second (dt = 1 s):'
+      call logmsg(trim(line)//trim(others))
+   end subroutine
 
    ! ---------------------------------------------------------------------------------------------------------------
    subroutine initialize_state()
@@ -270,6 +300,7 @@ contains
       real(rk) :: fpel(n_int), fsf(n_sf), fben(n_bt), dy(nlayer, n_int)
       integer :: b, n, k0, q
       rhs = 0.0_rk
+      n_rhs_evals = n_rhs_evals + 1
       call link_state(c)
       call prepare()
       if (capture) then
@@ -327,6 +358,7 @@ contains
       real(rk) :: ppb(numc, numc), ddb(numc, numc)
       integer :: b, n, k0, j, ks
       pp = 0.0_rk
+      n_rhs_evals = n_rhs_evals + 1
       dd = 0.0_rk
       call link_state(c)
       call prepare()
@@ -397,6 +429,7 @@ contains
          return
       end if
       call link_state_global()
+      first_muted_message = ''
       mute_log = .true.
       ok = .true.
       do b = 1, nbox
@@ -444,6 +477,7 @@ contains
       logical :: ok
       integer :: j
       t_model = t
+      t_step = t
       if (adaptive) then
          call integrate_step(dt, 0)
       else
@@ -477,49 +511,112 @@ contains
       call link_state_global()
    end subroutine
 
-   recursive subroutine integrate_step(h, depth)
+   subroutine integrate_step(h, depth0)
+      ! Advance by h with the 0-D driver's halving policy, as an adaptive walk instead of a binary recursion: a
+      ! rejected sub-step is retried at half its size; an accepted one lets the next sub-step grow back (doubling,
+      ! at most to what remains). Only when the size would fall below dt*min_dt_fraction is the step taken and the
+      ! state repaired (repair_state), counted with its signed mass, or the run stopped. The recursion of the 0-D
+      ! driver re-descended to the minimum size for every sibling half when a sink does not vanish with its own
+      ! substrate (2**depth sub-steps per biological step); the walk descends once per occurrence.
       real(rk), intent(in) :: h
-      integer,  intent(in) :: depth
+      integer,  intent(in) :: depth0
       real(rk), allocatable :: c_saved(:,:), sf_saved(:), bf_saved(:)
+      real(rk) :: done, s
+      integer :: depth
+      logical :: halved
       character(len=32) :: hstr
 
       allocate(c_saved(0:ncell-1, numc), sf_saved(ncq), bf_saved(ncq))
-      c_saved = cc
-      sf_saved = sflux_cq
-      bf_saved = bflux_cq
-      call one_step(h)
-      if (state_is_valid()) then
-         smallest_dt = min(smallest_dt, h)
-         max_depth = max(max_depth, depth)
+      done = 0.0_rk
+      s = h
+      depth = depth0
+      halved = .false.
+      do while (done < h*(1.0_rk - 1.0e-12_rk))
+         s = min(s, h - done)
+         c_saved = cc
+         sf_saved = sflux_cq
+         bf_saved = bflux_cq
+         t_model = t_step + done
+         call one_step(s)
+         if (state_is_valid()) then
+            smallest_dt = min(smallest_dt, s)
+            max_depth = max(max_depth, depth)
+            done = done + s
+            if (depth > 0) then
+               s = 2.0_rk*s
+               depth = depth - 1
+            end if
+            cycle
+         end if
+         if (.not. halved) n_substep_events = n_substep_events + 1
+         halved = .true.
+         if (s*0.5_rk < dt_nominal*min_fraction .and. .not. repair) call report_invalid(c_saved, s)
+         cc = c_saved
+         sflux_cq = sf_saved
+         bflux_cq = bf_saved
+         call link_state_global()
+         if (s*0.5_rk < dt_nominal*min_fraction .or. .not. (s*0.5_rk > 0.0_rk .and. s*0.5_rk < s)) then
+            if (repair) then
+               call one_step(s)
+               call repair_now()
+               smallest_dt = min(smallest_dt, s)
+               if (.not. state_is_valid()) then
+                  call report_invalid(cc, 1.0_rk)
+                  call report_nonfinite_rhs(c_saved)
+                  call fatal('integrate_step', 'the repaired state is still invalid: '//trim(first_muted_message))
+               end if
+               done = done + s
+               cycle
+            end if
+            write (hstr, '(g0)') s
+            call fatal('integrate_step', 'no admissible step exists at dt='//trim(hstr)//' s: halving reached '// &
+               'min_dt_fraction and the state is STILL invalid (a sink that does not vanish with its own substrate?). '// &
+               'First invalid state: '//trim(first_muted_message))
+         end if
+         s = 0.5_rk*s
+         depth = depth + 1
+      end do
+      t_model = t_step
+   end subroutine integrate_step
+
+   subroutine report_nonfinite_rhs(c0)
+      ! non-finite rates at a finite state: the entries and the environment of their cells
+      real(rk), intent(in) :: c0(nlayer, nbox, numc)
+      real(rk) :: r(nlayer, nbox, numc)
+      integer :: j, b, k, n
+      character(len=512) :: line
+      if (check_finite_used(c0) /= 0) then
+         call logmsg('the state was already non-finite before the step: '//trim(state_name(check_finite_used(c0))))
          return
       end if
-      if (h*0.5_rk < dt_nominal*min_fraction .and. .not. repair) call report_invalid(c_saved, h)
-      cc = c_saved
-      sflux_cq = sf_saved
-      bflux_cq = bf_saved
+      call rhs_impl(c0, r)
+      n = 0
+      do b = 1, nbox
+         do k = kb(b), nlayer
+            do j = 1, numc
+               if (j > n_int .and. j <= n_int + n_bt .and. k /= kb(b)) cycle
+               if (j > n_int + n_bt .and. k /= nlayer) cycle
+               if (r(k, b, j) /= r(k, b, j) .or. abs(r(k, b, j)) > huge(1.0_rk)) then
+                  n = n + 1
+                  if (n <= 12) then
+                     write (line, '(a,a,i0,a,i0,a,es12.4,a,6es11.3)') 'non-finite rate of ', trim(state_name(j))//' box ', b, &
+                        ' slot ', k, ' value ', c0(k, b, j), ' | T S rho h z p:', temp(k, b), salt(k, b), rho(k, b), &
+                        thick(k, b), zdepth(k, b), pres(k, b)
+                     call logmsg(trim(line))
+                  end if
+               end if
+            end do
+         end do
+      end do
+      write (line, '(a,i0)') 'non-finite rates in total: ', n
+      call logmsg(trim(line))
       call link_state_global()
-      if (h*0.5_rk < dt_nominal*min_fraction .or. .not. (h*0.5_rk > 0.0_rk .and. h*0.5_rk < h)) then
-         if (repair) then
-            call one_step(h)
-            call repair_now()
-            smallest_dt = min(smallest_dt, h)
-            if (.not. state_is_valid()) call fatal('integrate_step', 'the repaired state is still invalid')
-            return
-         end if
-         write (hstr, '(g0)') h
-         call fatal('integrate_step', 'no admissible step exists at dt='//trim(hstr)//' s: halving reached '// &
-            'min_dt_fraction and the state is STILL invalid (a sink that does not vanish with its own substrate?). '// &
-            'First invalid state: '//trim(first_muted_message))
-      end if
-      if (depth == 0) n_substep_events = n_substep_events + 1
-      call integrate_step(h*0.5_rk, depth + 1)
-      call integrate_step(h*0.5_rk, depth + 1)
-   end subroutine integrate_step
+   end subroutine
 
    subroutine report_invalid(c0, h)
       ! the entries that left their valid range in the rejected step: value before, after and the implied rate
       real(rk), intent(in) :: c0(nlayer, nbox, numc), h
-      real(rk) :: c1(nlayer, nbox, numc), vmin
+      real(rk) :: c1(nlayer, nbox, numc), vmin, vmax
       integer :: j, b, k, n
       character(len=256) :: line
       c1 = reshape(cc, (/nlayer, nbox, numc/))
@@ -527,16 +624,19 @@ contains
       do j = 1, numc
          if (j <= n_int) then
             vmin = model%interior_state_variables(j)%minimum
+            vmax = model%interior_state_variables(j)%maximum
          else if (j <= n_int + n_bt) then
             vmin = model%bottom_state_variables(j - n_int)%minimum
+            vmax = model%bottom_state_variables(j - n_int)%maximum
          else
             vmin = model%surface_state_variables(j - n_int - n_bt)%minimum
+            vmax = model%surface_state_variables(j - n_int - n_bt)%maximum
          end if
          do b = 1, nbox
             do k = kb(b), nlayer
                if (j > n_int .and. j <= n_int + n_bt .and. k /= kb(b)) cycle
                if (j > n_int + n_bt .and. k /= nlayer) cycle
-               if (c1(k, b, j) < vmin .or. c1(k, b, j) /= c1(k, b, j)) then
+               if (c1(k, b, j) < vmin .or. c1(k, b, j) /= c1(k, b, j) .or. c1(k, b, j) > vmax) then
                   n = n + 1
                   if (n <= 10) then
                      write (line, '(a,a,i0,a,i0,a,es12.4,a,es12.4,a,es12.4,a)') trim(state_name(j)), ' box ', b, ' slot ', k, ': ', &
@@ -586,12 +686,14 @@ contains
       ! weights of every state variable in every conserved quantity (FABM conserved quantities are weighted sums of
       ! state variables); used for budgets of transported mass. Checked against FABM's own totals for the state.
       real(rk), allocatable, target :: cw(:,:,:), bw(:,:), sw(:,:)
+      real(rk), parameter :: pert = 100.0_rk   ! weights are exact for weighted sums; a large step limits round-off
+      real(rk) :: ci_save(nlayer, nbox), cb_save(nbox)
       real(rk) :: s(nlayer, ncq), s0(nlayer, ncq), h(ncq), h0(ncq), tfabm(ncq), tw(nbox, ncq), err, scale
       integer :: j, b, k, n
       character(len=256) :: line
       allocate(w_int(ncq, n_int), w_bt(ncq, n_bt), w_sf(ncq, n_sf))
       allocate(cw(nlayer, nbox, n_int), bw(nbox, n_bt), sw(nbox, n_sf))
-      ! perturb the actual state by one unit per variable (weighted sums are computed in prepare_inputs, so it is
+      ! perturb the actual state by pert per variable (weighted sums are computed in prepare_inputs, so it is
       ! called for every evaluation; a perturbation of a realistic state keeps the models' diagnostics finite)
       call copy_state(cc, cw, bw, sw)
       call model%link_all_interior_state_data(cw)
@@ -602,25 +704,28 @@ contains
       call model%get_interior_conserved_quantities(kb(1), nlayer, 1, s0(1:n, :))
       call model%get_horizontal_conserved_quantities(1, h0)
       do j = 1, n_int
-         cw(:, :, j) = cw(:, :, j) + 1.0_rk
+         ci_save = cw(:, :, j)
+         cw(:, :, j) = cw(:, :, j) + pert
          call prepare()
          call model%get_interior_conserved_quantities(kb(1), nlayer, 1, s(1:n, :))
-         w_int(:, j) = s(n, :) - s0(n, :)
-         cw(:, :, j) = cw(:, :, j) - 1.0_rk
+         w_int(:, j) = (s(n, :) - s0(n, :))/pert
+         cw(:, :, j) = ci_save
       end do
       do j = 1, n_bt
-         bw(:, j) = bw(:, j) + 1.0_rk
+         cb_save = bw(:, j)
+         bw(:, j) = bw(:, j) + pert
          call prepare()
          call model%get_horizontal_conserved_quantities(1, h)
-         w_bt(:, j) = h - h0
-         bw(:, j) = bw(:, j) - 1.0_rk
+         w_bt(:, j) = (h - h0)/pert
+         bw(:, j) = cb_save
       end do
       do j = 1, n_sf
-         sw(:, j) = sw(:, j) + 1.0_rk
+         cb_save = sw(:, j)
+         sw(:, j) = sw(:, j) + pert
          call prepare()
          call model%get_horizontal_conserved_quantities(1, h)
-         w_sf(:, j) = h - h0
-         sw(:, j) = sw(:, j) - 1.0_rk
+         w_sf(:, j) = (h - h0)/pert
+         sw(:, j) = cb_save
       end do
       call link_state_global()
       call prepare()

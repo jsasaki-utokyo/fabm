@@ -118,6 +118,7 @@ program fabm_box
       if (transport) then
          call transport_interval(t, dt_bio, n_int, cc(:, 1:n_int))
       end if
+      if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after transport')
       call load_record(record_of_time(t + 0.5_rk*dt_bio))
       call update_geometry()
       call state_mass(cc, m1)
@@ -145,6 +146,7 @@ program fabm_box
          call prepare()
          call vertical_movement(wv)
          call sinking_step(dt_bio, n_int, cc(:, 1:n_int), wv)
+         if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after sinking')
          call state_mass(cc, m1)
          sk_change = sk_change + (m1 - m0)
          if (output_budgets) then
@@ -235,6 +237,11 @@ program fabm_box
    call logmsg(trim(line))
    write (line, '(a,i0,a,f12.4,a,f12.4,a)') 'cost per cell-step (', ncell_used, ' cells): FABM ', &
       1.0e6_rk*wall_bio/(real(nsteps, rk)*ncell_used), ' us, total ', 1.0e6_rk*wall_tot/(real(nsteps, rk)*ncell_used), ' us'
+   call logmsg(trim(line))
+   ! the cost of one FABM evaluation is the benchmark that does not depend on halving or on the ODE scheme
+   write (line, '(a,i0,a,f8.3,a,f12.4,a)') 'FABM right-hand sides: ', n_rhs_evals, ' (', &
+      real(n_rhs_evals, rk)/nsteps, ' per step); cost per cell and evaluation: ', &
+      1.0e6_rk*wall_bio/(real(max(n_rhs_evals, 1_8), rk)*ncell_used), ' us'
    call logmsg(trim(line))
    call close_operator()
    call logmsg('fabm_box: done')
