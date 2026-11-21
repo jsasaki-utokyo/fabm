@@ -104,3 +104,24 @@ direction (net vs two-way), one-column implicit diffusion against the exact disc
 one-column through-flow advection and sinking against replicas of the schemes, positivity under flows of ~20
 volumes per record (sub-stepping). `make_ersem_case.py` builds a closed 10-box × 30-slot operator for an
 ERSEM run (conservation of N, P, Si, C including benthic pools; cost per cell-step).
+
+Results (GENKAI, ifx 2025.1, 2026-11-22):
+
+* transport tests: all pass; mass residuals 1e-15 to 2e-14 relative, uniform tracers stay uniform to
+  5e-15, driver volume equals the file volume to 1e-14 (job 7644461);
+* ERSEM d85513a, closed 10-box × 30-slot operator (270 cells), 30 days, Euler, `dt_bio` 600 s,
+  `fabm_P53_A4` with `h_supply` 0.01 on the benthic dissolved columns and Q10 temperature responses
+  (TB-FVCOM `box-ersem/config/fabm_P53_A4_hsupply_q10.yaml`): P and Si (incl. benthic pools) conserved to
+  4e-15 and 7e-18 relative; C closes to the air–sea flux to 2e-15; N falls by 2.1e9 mmol (0.24 %) through
+  interior processes (pelagic denitrification; the bed's net N source is 6e-3 mmol); the FABM step costs
+  **3.1 µs per cell and right-hand-side evaluation**. The sealed boxes drive O2 and benthic O2 to zero
+  with sinks that do not vanish, so ~16 clips per step were needed (36 evaluations per step,
+  112 µs per cell-step); the clipping created 4.6e7 mmol N (5e-5 of the total) and is reported.
+
+Known model-side findings from these runs (ERSEM, not the driver): `K_H2S` (benthic H2S column) draws H2S
+from water that holds none unless `h_supply` > 0; with `iswTemp: 2` the polynomial CTMI of P6 (Tmin 10, Topt
+26, Tmax 32) has a third root at 16.4 °C and non-finite P6 rates appeared at 16.4 and 17.6 °C
+(`primary_producer.F90:481` divides by the gross rate).
+
+Practical setting: with `repair_state` the halving floor `min_dt_fraction` should be coarse (e.g. 1/16);
+a floor of 1e-4 made every persistent zero-state sink descend 13 levels per occurrence.
