@@ -203,8 +203,17 @@ YAML_FIXTURE = """instances:
   bf_flux:
     model: external_bottom_flux
     coupling:\n      target: bf/c\n      flux: fb/data
+  # review r2 #3: x relaxes towards the operator temperature, which changes at every record boundary
+  x:
+    model: bb/passive
+    initialization:\n      c: 10.0
+  x_relax:
+    model: interior_relaxation
+    coupling:\n      original: x/c\n      target: standard_variable(temperature)
+    parameters:\n      rate: 2.0e-4
   prey:
     model: bb/passive
+    parameters:\n      conserved: true
     initialization:\n      c: 5.0
   waste:
     model: bb/passive
@@ -390,7 +399,7 @@ def main(out):
                    vol0, nrec, ref=epoch_ref, t0=epoch_t0, wctol=wct, handover=hnd)
     n73 = int(nrec * REC // dt73)
     (out / "epoch73.nml").write_text(nml("epoch73", "epoch73.nc", "passive2.yaml",
-        extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + n73 * dt73)}'\n closure = 'twoway'\n"
+        extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nrec * REC)}'\n closure = 'twoway'\n"
                   " init_file = 'closed3x4_init.nc'", output_interval=n73 * dt73))
 
     # ---------------------------------------------------------------- fixture: two columns, analytic FABM sources
@@ -408,20 +417,25 @@ def main(out):
     wup = np.zeros((nrecf, 2, 4)); wdn = np.zeros_like(wup); kcf = np.zeros_like(wup)
     wup[:, 0, 1:3] = 0.1 * volf[0, 0]; wdn[:, 0, 1:3] = 0.1 * volf[0, 0]
     kcf[:, 1, 1] = 0.05 * volf[1, 0]
+    tempf = np.zeros((nrecf, 2, 3))
+    for r in range(nrecf):
+        tempf[r] = 10.0 + 2.0 * r          # review r2 #3: time-dependent input, constant within a record
     write_operator(out / "fixture.nc", areaf, kbf, lkf, qab, qba, wup, wdn, kcf, np.zeros((nrecf, 0, 3)), [],
-                   np.zeros((nrecf, 2)), volf, nrecf, ref=epoch_ref, t0=epoch_t0)
+                   np.zeros((nrecf, 2)), volf, nrecf, ref=epoch_ref, t0=epoch_t0, temp=tempf)
     (out / "fixture.yaml").write_text(YAML_FIXTURE)
     (out / "repair.yaml").write_text(YAML_REPAIR)
     nf = int(nrecf * REC // dt73)
-    for ode in (1, 3):
+    for ode in (1, 2, 3):
         (out / f"fixture_ode{ode}.nml").write_text(nml(f"fixture_ode{ode}", "fixture.nc", "fixture.yaml",
-            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nf * dt73)}'\n ode_method = {ode}\n"
+            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nrecf * REC)}'\n ode_method = {ode}\n"
                       " adaptive_dt = .true.\n repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'",
             output_interval=dt73 * 10))
 
-    (out / "repair.nml").write_text(nml("repair", "fixture.nc", "repair.yaml",
-        extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nf * dt73)}'\n adaptive_dt = .true.\n"
-                  " repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'", output_interval=dt73 * 10))
+    for ode in (1, 2, 3):   # review r2 #1 #3: repair under every scheme (RK: Euler fallback at the floor)
+        (out / f"repair_ode{ode}.nml").write_text(nml(f"repair_ode{ode}", "fixture.nc", "repair.yaml",
+            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nrecf * REC)}'\n ode_method = {ode}\n"
+                      " adaptive_dt = .true.\n repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'",
+            output_interval=dt73 * 10))
 
     # ---------------------------------------------------------------- bc_ramp: OBC concentration rising 0 -> 1
     Ab, Vb, Q = 1.0e6, 5.0e6, 100.0

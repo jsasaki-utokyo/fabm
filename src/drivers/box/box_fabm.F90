@@ -24,7 +24,7 @@ module box_fabm
 
    private
    ! jsasaki 2026-11-22: review r1 #6 #12: validate_initial, refresh_outputs
-   public validate_initial, refresh_outputs
+   public validate_initial, refresh_outputs, compute_weights   ! jsasaki 2026-11-22: review r2: compute_weights
    public init_fabm, initialize_state, bio_step, link_state_global, prepare, vertical_movement, compute_totals, state_mass, &
           check_finite_used, benthic_step, report_bio_statistics
    public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
@@ -57,6 +57,8 @@ module box_fabm
 
    ! statistics and signed repair mass
    integer(kind=8) :: n_substep_events = 0, n_clip_events = 0, n_invalid = 0, n_nonfinite = 0
+   integer(kind=8), public :: n_euler_fallback = 0   ! jsasaki 2026-11-22: review r2 #1
+   integer :: ode_run = 1
    integer :: max_depth = 0
    real(rk) :: smallest_dt = huge(1.0_rk)
    real(rk), allocatable :: rep_mass(:)     ! (numc) signed mass added by repairs (interior: units*m3; bed: units*m2*m2)
@@ -191,19 +193,7 @@ contains
       allocate(rep_mass(numc), rep_cq(nbox, ncq), sflux_cq(nbox, ncq), bflux_cq(nbox, ncq), sflux_acc(nbox, ncq), &
                bflux_acc(nbox, ncq))
       rep_mass = 0.0_rk; rep_cq = 0.0_rk; sflux_cq = 0.0_rk; bflux_cq = 0.0_rk; sflux_acc = 0.0_rk; bflux_acc = 0.0_rk
-      select case (ode)
-      case (1)
-         stage_offset = (/0.0_rk/)
-         stage_weight = (/1.0_rk/)
-      case (2)
-         stage_offset = (/0.0_rk, 0.5_rk/)
-         stage_weight = (/0.0_rk, 1.0_rk/)
-      case (3)
-         stage_offset = (/0.0_rk, 0.5_rk, 0.5_rk, 1.0_rk/)
-         stage_weight = (/1.0_rk/6, 1.0_rk/3, 1.0_rk/3, 1.0_rk/6/)
-      case default
-         call fatal('init_fabm', 'ode_method must be 1 (Euler), 2 (RK2) or 3 (RK4)')
-      end select
+      call set_scheme(ode)   ! jsasaki 2026-11-22: review r2 #1: also used by the Euler fallback
       !<--- jsasaki 2026-11-22
       allocate(cq_names(ncq), cq_units(ncq))
       do i = 1, ncq
@@ -256,7 +246,7 @@ contains
       end do
       call store_horizontal(cc)
       call fill_unused(cc)
-      call compute_weights()
+      ! jsasaki 2026-11-22: review r2 (r1 #6): the weights are computed by the host after validate_initial
    end subroutine
 
    ! ---------------------------------------------------------------------------------------------------------------
@@ -569,6 +559,25 @@ contains
       call link_state_global()
    end subroutine
 
+   subroutine set_scheme(m)
+      ! jsasaki 2026-11-22: review r2 #1: scheme and its stage times/weights (switched for the Euler fallback)
+      integer, intent(in) :: m
+      ode = m
+      select case (m)
+      case (1)
+         stage_offset = (/0.0_rk/)
+         stage_weight = (/1.0_rk/)
+      case (2)
+         stage_offset = (/0.0_rk, 0.5_rk/)
+         stage_weight = (/0.0_rk, 1.0_rk/)
+      case (3)
+         stage_offset = (/0.0_rk, 0.5_rk, 0.5_rk, 1.0_rk/)
+         stage_weight = (/1.0_rk/6, 1.0_rk/3, 1.0_rk/3, 1.0_rk/6/)
+      case default
+         call fatal('set_scheme', 'ode_method must be 1 (Euler), 2 (RK2) or 3 (RK4)')
+      end select
+   end subroutine
+
    subroutine commit_fluxes(h)
       ! an accepted trial: add its interface fluxes (stage-weighted rates times h)
       real(rk), intent(in) :: h
@@ -620,10 +629,23 @@ contains
          if (.not. halved) n_substep_events = n_substep_events + 1
          halved = .true.
          if (s*0.5_rk < dt_nominal*min_fraction .or. .not. (s*0.5_rk > 0.0_rk .and. s*0.5_rk < s)) then
+            !---> jsasaki 2026-11-22: review r2 #1: at the floor with repair, an RK trial that passed an inadmissible
+            ! stage (a pool at its bound with a persistent sink: every RK midpoint is negative) or became non-finite
+            ! is retried from the saved state as one Euler step, counted; that trial's fluxes and repair are booked
+            if (repair .and. ode > 1 .and. (stage_bad .or. check_finite_used(cc) /= 0)) then
+               cc = c_saved
+               call link_state_global()
+               ode_run = ode
+               call set_scheme(1)
+               call one_step(t_step + done, s)
+               call set_scheme(ode_run)
+               n_euler_fallback = n_euler_fallback + 1
+            end if
             ! the floor: repair a finite trial without inadmissible stages, or stop
             if (repair .and. .not. stage_bad .and. check_finite_used(cc) == 0) then
                call commit_fluxes(s)
-               call repair_now()
+               if (.not. state_is_valid()) call repair_now()
+               !<--- jsasaki 2026-11-22
                smallest_dt = min(smallest_dt, s)
                if (.not. state_is_valid()) then
                   call report_invalid(cc, 1.0_rk)
@@ -755,6 +777,9 @@ contains
       call logmsg(trim(line))
       write (line, '(a,i0,a,i0,a,i0)') 'bio step: invalid-state detections = ', n_invalid, ', non-finite = ', &
          n_nonfinite, ', repairs (clipping) = ', n_clip_events
+      call logmsg(trim(line))
+      ! jsasaki 2026-11-22: review r2 #1: RK trials replaced by an Euler step at the floor
+      write (line, '(a,i0)') 'bio step: Euler fallbacks of RK trials at the halving floor = ', n_euler_fallback
       call logmsg(trim(line))
       if (n_clip_events > 0) then
          call logmsg('bio step: WARNING -- the state was repaired; signed mass created by the repairs:')

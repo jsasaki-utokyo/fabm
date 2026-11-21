@@ -14,7 +14,8 @@ cd "$OUT" || exit 1
 "$PY" "$HERE/make_cases.py" . || exit 1
 status=0
 for cfg in closed3x4_twoway closed3x4_net positivity open_uniform_twoway open_uniform_net twobox_twoway twobox_net \
-           column_diff column_adv sinking epoch73 fixture_ode1 fixture_ode3 repair bc_ramp; do
+           column_diff column_adv sinking epoch73 fixture_ode1 fixture_ode2 fixture_ode3 repair_ode1 repair_ode2 \
+           repair_ode3 bc_ramp; do
   if "$BIN" "$cfg.nml" > "$cfg.log" 2>&1; then
     echo "ran $cfg: $(grep -E 'transport: record pieces' "$cfg.log")"
   else
@@ -23,8 +24,11 @@ for cfg in closed3x4_twoway closed3x4_net positivity open_uniform_twoway open_un
 done
 if [[ -n "$ERSEM_YAML" ]]; then
   mkdir -p ersem && cp "$ERSEM_YAML" ersem/fabm.yaml
-  (cd ersem && "$PY" "$HERE/make_ersem_case.py" . fabm.yaml 1 1 0.0625 && "$BIN" ersem10_ode1.nml > ersem10_ode1.log 2>&1) \
-    || { echo "RUN FAILED: ersem (see $OUT/ersem/ersem10_ode1.log)"; tail -5 ersem/ersem10_ode1.log; status=1; }
+  # review r2 #1: Euler and RK4 (RK falls back to Euler at the halving floor in hypoxic cells)
+  for ode in 1 3; do
+    (cd ersem && "$PY" "$HERE/make_ersem_case.py" . fabm.yaml 1 $ode 0.0625 && "$BIN" ersem10_ode$ode.nml > ersem10_ode$ode.log 2>&1) \
+      || { echo "RUN FAILED: ersem ode $ode (see $OUT/ersem/ersem10_ode$ode.log)"; tail -5 ersem/ersem10_ode$ode.log; status=1; }
+  done
 fi
 "$PY" "$HERE/check_cases.py" . || status=1
 exit $status

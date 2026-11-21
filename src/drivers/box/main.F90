@@ -30,7 +30,7 @@ program fabm_box
    real(rk), allocatable :: tot0(:,:), tot1(:,:), m0(:), m1(:), wv(:,:,:)
    ! jsasaki 2026-11-22: review r1 #5 #11: record pieces of a step; per-box boundary budgets
    real(rk), allocatable :: tr_change(:), sk_change(:), bio_change(:), mass_start(:)
-   real(rk), allocatable :: br0(:,:), bi0(:,:), bo0(:,:), bp0(:,:), bv0(:,:)
+   real(rk), allocatable :: br0(:,:), bi0(:,:), bo0(:,:), bp0(:,:), bv0(:,:), bx0(:,:)   ! jsasaki 2026-11-22: review r2 #4: bx0
    real(rk) :: tend, tp1, dtp, bnd
    integer :: ir
    character(len=64), allocatable :: names(:)
@@ -63,8 +63,9 @@ program fabm_box
    end if
    if (t_start < rec_time(1) - 1.0e-6_rk .or. t_stop > rec_time(nrec+1) + 1.0e-6_rk .or. .not. t_stop > t_start) &
       call fatal('fabm_box', 'start/stop must lie inside the operator period and stop > start')
-   nsteps = nint((t_stop - t_start)/dt_bio)
-   if (abs(nsteps*dt_bio - (t_stop - t_start)) > 1.0e-6_rk) call fatal('fabm_box', '(stop - start) must be a multiple of dt_bio')
+   ! jsasaki 2026-11-22: review r2 #6: a final partial step reaches the exact stop (no multiple of dt_bio required)
+   nsteps = ceiling((t_stop - t_start)/dt_bio - time_tol/dt_bio)
+   if (nsteps < 1) call fatal('fabm_box', 'stop must be later than start')
    nout = nint(output_interval/dt_bio)
    call logmsg('period: '//model_time_string(t_start)//' to '//model_time_string(t_stop))
    write (line, '(a,f10.2,a,i0,a,i0,a,a,a,a)') 'dt_bio = ', dt_bio, ' s, steps = ', nsteps, ', ode_method = ', &
@@ -97,11 +98,13 @@ program fabm_box
    ! split at record boundaries so that transport, sinking and FABM each use the forcing of the record they lie in;
    ! budgets per box (incl. the operator's volume corrections); diagnostics refreshed at the output state
    call validate_initial()
+   call compute_weights()   ! jsasaki 2026-11-22: review r2 (r1 #6): prepare() only after the state is validated
    call prepare()
 
    allocate(tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), wv(nlayer, nbox, n_int))
    allocate(tr_change(numc), sk_change(numc), bio_change(numc), mass_start(numc))
    allocate(br0(nbox, n_int), bi0(nbox, n_int), bo0(nbox, n_int), bp0(nbox, n_int), bv0(nbox, n_int))
+   allocate(bx0(nbox, n_int))   ! jsasaki 2026-11-22: review r2 #4
    tr_change = 0.0_rk; sk_change = 0.0_rk; bio_change = 0.0_rk
    call state_mass(cc, mass_start)
    call compute_totals(cc, tot0)
@@ -117,7 +120,8 @@ program fabm_box
    call system_clock(cstart, crate)
    do istep = 1, nsteps
       t = t_start + (istep - 1)*dt_bio
-      tend = t_start + istep*dt_bio
+      tend = min(t_start + istep*dt_bio, t_stop)   ! jsasaki 2026-11-22: review r2 #6: partial final step
+      if (istep == nsteps) tend = t_stop
       do while (t < tend - time_tol)
          ! the piece of this step inside one record
          ir = record_of_time(t)
@@ -129,6 +133,7 @@ program fabm_box
          call state_mass(cc, m0)
          call compute_totals(cc, tot0)
          br0 = tbud_river; bi0 = tbud_obc_in; bo0 = tbud_obc_out; bp0 = tbud_pe; bv0 = tbud_vc
+         bx0 = tbud_ex   ! jsasaki 2026-11-22: review r2 #4
          if (transport) call transport_interval(t, dtp, n_int, cc(:, 1:n_int))
          if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after transport')
          call load_record(ir)
@@ -144,6 +149,8 @@ program fabm_box
                bud(b, q, it_obc_out) = bud(b, q, it_obc_out) + sum(w_int(q, :)*(tbud_obc_out(b, :) - bo0(b, :)))
                bud(b, q, it_pe)      = bud(b, q, it_pe)      + sum(w_int(q, :)*(tbud_pe(b, :) - bp0(b, :)))
                bud(b, q, it_vcorr)   = bud(b, q, it_vcorr)   + sum(w_int(q, :)*(tbud_vc(b, :) - bv0(b, :)))
+               ! jsasaki 2026-11-22: review r2 #4: internal link transfers, booked independently of the inventory
+               bud(b, q, it_exchange) = bud(b, q, it_exchange) + sum(w_int(q, :)*(tbud_ex(b, :) - bx0(b, :)))
             end do
          end do
          call system_clock(c1)
@@ -193,6 +200,10 @@ program fabm_box
 
       if (mod(istep, nout) == 0 .or. istep == nsteps) then
          call compute_totals(cc, tot1)
+         ! jsasaki 2026-11-22: review r2 #7: forcing and geometry of the record valid at the output time (at the
+         ! operator's final endpoint the last record); the integrated volume is kept
+         call load_record(record_of_time(tend))
+         call update_geometry()
          call refresh_outputs(tend)
          call write_output(tend, tot1)
       end if

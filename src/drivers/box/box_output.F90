@@ -12,12 +12,14 @@ module box_output
    public init_output, write_output, close_output
    !---> jsasaki 2026-11-22: review r1 #11: budget terms per box and conserved quantity; domain = sum over boxes
    public bud, bud_total0, nterm, term_names, it_river, it_obc_in, it_obc_out, it_pe, it_vcorr, it_transport, &
-          it_sinking, it_bio, it_surface, it_bottom, it_repair
-   integer, parameter :: nterm = 11
+          it_sinking, it_bio, it_surface, it_bottom, it_repair, it_exchange
+   integer, parameter :: nterm = 12   ! jsasaki 2026-11-22: review r2 #4: + exchange (internal link transfers)
    integer, parameter :: it_river = 1, it_obc_in = 2, it_obc_out = 3, it_pe = 4, it_vcorr = 5, it_transport = 6, &
-                         it_sinking = 7, it_bio = 8, it_surface = 9, it_bottom = 10, it_repair = 11
+                         it_sinking = 7, it_bio = 8, it_surface = 9, it_bottom = 10, it_repair = 11, &
+                         it_exchange = 12
    character(len=16), parameter :: term_names(nterm) = [character(len=16) :: 'river', 'obc_in', 'obc_out', 'pe', &
-      'vcorr', 'transport_change', 'sinking_change', 'bio_change', 'surface_flux', 'bottom_flux', 'repair']
+      'vcorr', 'transport_change', 'sinking_change', 'bio_change', 'surface_flux', 'bottom_flux', 'repair', &
+      'exchange']
    character(len=128), parameter :: term_long(nterm) = [character(len=128) :: 'cumulative river input', &
       'cumulative open-boundary inflow', 'cumulative open-boundary outflow', &
       'cumulative P-E input (no_precipitation_dilution)', &
@@ -26,7 +28,8 @@ module box_output
       'cumulative change during sinking (0)', 'cumulative change during the FABM step', &
       'cumulative net surface source (stage-weighted rates of accepted steps)', &
       'cumulative net bottom source incl. pelagic exchange (stage-weighted rates of accepted steps)', &
-      'cumulative signed amount created by repairs']
+      'cumulative signed amount created by repairs', &
+      'cumulative signed internal link transfer into the box (sums to zero over the domain)']
    integer, allocatable :: v_cq_box(:), v_cq_tot(:), v_dom(:,:), v_box(:,:)
    logical :: budgets = .true.
    real(rk), allocatable :: bud(:,:,:)      ! (nbox, ncq, nterm), units of the quantity * m3

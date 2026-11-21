@@ -22,11 +22,13 @@ module box_transport
    private
    public transport_interval, sinking_step, init_transport
    ! jsasaki 2026-11-22: review r1 #8, #11: tbud_vc (volume corrections); all budgets per box (nbox, nvar)
-   public tbud_river, tbud_obc_in, tbud_obc_out, tbud_pe, tbud_vc, n_substeps_total, n_pieces_total, n_retries_total, max_substeps_used
+   public tbud_river, tbud_obc_in, tbud_obc_out, tbud_pe, tbud_vc, tbud_ex, n_substeps_total, n_pieces_total, &
+          n_retries_total, max_substeps_used
 
    logical,  allocatable :: pe_carries_conc(:)          ! FABM no_precipitation_dilution
    ! jsasaki 2026-11-22: review r1 #11: boundary mass per box and variable (domain = sum over boxes)
    real(rk), allocatable :: tbud_river(:,:), tbud_obc_in(:,:), tbud_obc_out(:,:), tbud_pe(:,:), tbud_vc(:,:)
+   real(rk), allocatable :: tbud_ex(:,:)   ! jsasaki 2026-11-22: review r2 #4: signed internal link transfer into each box
    logical :: any_pe_conc = .false.
    integer(kind=8) :: n_substeps_total = 0, n_pieces_total = 0, n_retries_total = 0
    integer :: max_substeps_used = 0
@@ -45,6 +47,8 @@ contains
       !---> jsasaki 2026-11-22: review r1 #11: per-box budgets; #4: whether any tracer carries concentration with P-E
       allocate(pe_carries_conc(n_int), tbud_river(nbox, n_int), tbud_obc_in(nbox, n_int), tbud_obc_out(nbox, n_int), &
                tbud_pe(nbox, n_int), tbud_vc(nbox, n_int))
+      allocate(tbud_ex(nbox, n_int))   ! jsasaki 2026-11-22: review r2 #4
+      tbud_ex = 0.0_rk
       pe_carries_conc = no_precipitation_dilution
       any_pe_conc = any(pe_carries_conc)
       tbud_river = 0.0_rk; tbud_obc_in = 0.0_rk; tbud_obc_out = 0.0_rk; tbud_pe = 0.0_rk; tbud_vc = 0.0_rk
@@ -117,7 +121,7 @@ contains
       real(rk) :: fa(nlink), fb(nlink), up(size(rw_up,1), nbox), dn(size(rw_up,1), nbox)
       real(rk) :: out(nlayer, nbox), cmax
       real(rk), allocatable :: c_save(:,:,:), v_save(:,:)
-      real(rk), allocatable :: br(:,:), bi(:,:), bo(:,:), bp(:,:), bv(:,:)
+      real(rk), allocatable :: br(:,:), bi(:,:), bo(:,:), bp(:,:), bv(:,:), bx(:,:)   ! jsasaki 2026-11-22: review r2 #4: bx
       integer :: nsub, isub, l, a, ka, bb, kk, i, k, b
       logical :: ok
 
@@ -155,18 +159,18 @@ contains
       nsub = max(1, ceiling(cmax/courant))
 
       allocate(c_save(nlayer, nbox, nvar), v_save(nlayer, nbox))
-      allocate(br(nbox, nvar), bi(nbox, nvar), bo(nbox, nvar), bp(nbox, nvar), bv(nbox, nvar))
+      allocate(br(nbox, nvar), bi(nbox, nvar), bo(nbox, nvar), bp(nbox, nvar), bv(nbox, nvar), bx(nbox, nvar))   ! jsasaki 2026-11-22: review r2 #4
       c_save = c
       v_save = vol
       do
          if (nsub > nsub_max) call fatal('transport_piece', 'no admissible transport sub-step: the number of '// &
             'sub-steps exceeds max_substeps (volume would become non-positive?)')
-         br = 0.0_rk; bi = 0.0_rk; bo = 0.0_rk; bp = 0.0_rk; bv = 0.0_rk
+         br = 0.0_rk; bi = 0.0_rk; bo = 0.0_rk; bp = 0.0_rk; bv = 0.0_rk; bx = 0.0_rk   ! jsasaki 2026-11-22: review r2 #4
          ok = .true.
          do isub = 1, nsub
             ! the prescribed river/OBC concentrations averaged over this sub-step (#7)
             call update_bc_avg(tp + (isub - 1)*(tau/nsub), tp + isub*(tau/nsub))
-            call substep(tau/nsub, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, ok)
+            call substep(tau/nsub, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, bx, ok)   ! jsasaki 2026-11-22: review r2 #4
             if (.not. ok) exit
          end do
          if (ok) exit
@@ -180,6 +184,7 @@ contains
       tbud_obc_out = tbud_obc_out + bo
       tbud_pe = tbud_pe + bp
       tbud_vc = tbud_vc + bv
+      tbud_ex = tbud_ex + bx   ! jsasaki 2026-11-22: review r2 #4
       n_substeps_total = n_substeps_total + nsub
       n_pieces_total = n_pieces_total + 1
       max_substeps_used = max(max_substeps_used, nsub)
@@ -189,12 +194,14 @@ contains
    end subroutine transport_piece
 
    ! jsasaki 2026-11-22: review r1 #8 #11: volume corrections (bv) and per-box budgets
-   subroutine substep(dt, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, ok)
+   ! jsasaki 2026-11-22: review r2 #4: bx, the signed internal link transfer into each box
+   subroutine substep(dt, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, bx, ok)
       real(rk), intent(in)    :: dt
       integer,  intent(in)    :: nvar
       real(rk), intent(inout) :: c(nlayer, nbox, nvar)
       real(rk), intent(in)    :: fa(nlink), fb(nlink), up(:,:), dn(:,:), out(nlayer, nbox)
       real(rk), intent(inout) :: br(nbox, nvar), bi(nbox, nvar), bo(nbox, nvar), bp(nbox, nvar), bv(nbox, nvar)
+      real(rk), intent(inout) :: bx(nbox, nvar)   ! jsasaki 2026-11-22: review r2 #4
       logical,  intent(inout) :: ok
       real(rk) :: dv(nlayer, nbox), dm(nlayer, nbox, nvar), vn(nlayer), f, cext, q
       real(rk) :: lo(nlayer), di(nlayer), upc(nlayer), cp(nlayer), den(nlayer), rhs(nlayer)
@@ -221,6 +228,8 @@ contains
                f = dt*(fa(l)*c(ka, a, j) - fb(l)*c(kk, bb, j) + rh_exch(l)*(c(ka, a, j) - c(kk, bb, j)))
                dm(ka, a, j)  = dm(ka, a, j)  - f
                dm(kk, bb, j) = dm(kk, bb, j) + f
+               bx(a, j) = bx(a, j) - f    ! jsasaki 2026-11-22: review r2 #4
+               bx(bb, j) = bx(bb, j) + f
             end do
          else
             dv(ka, a) = dv(ka, a) + dt*(fb(l) - fa(l))

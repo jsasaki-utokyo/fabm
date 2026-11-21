@@ -236,6 +236,9 @@ contains
       end do
    end subroutine update_bc
 
+   !---> jsasaki 2026-11-22: review r2 #5: integrate only the knot segments that intersect [ta, tb], starting from
+   ! the bracketing knot found by bisection (no integral from the first knot: linear cost per sub-step, no
+   ! cancellation of two large integrals)
    subroutine update_bc_avg(ta, tb)
       ! time average of every prescribed series over [ta, tb] (piecewise linear between knots, constant beyond
       ! the ends), so that a sub-step injects the mass of the prescribed history, not of its start value
@@ -248,35 +251,60 @@ contains
       do s = 1, nseries
          associate (ser => series(s))
             if (ser%is_obc) then
-               c_obc(:, ser%ivar) = (antiderivative(ser, tb) - antiderivative(ser, ta))/(tb - ta)
+               c_obc(:, ser%ivar) = segment_average(ser, ta, tb)
             else
-               c_riv(:, ser%ivar) = (antiderivative(ser, tb) - antiderivative(ser, ta))/(tb - ta)
+               c_riv(:, ser%ivar) = segment_average(ser, ta, tb)
             end if
          end associate
       end do
    end subroutine update_bc_avg
 
-   function antiderivative(ser, x) result(f)
-      ! integral of the series from its first knot to x (negative for x before it)
+   function value_at(ser, i, x) result(v)
+      ! value of the series at x inside segment i (t(i) <= x <= t(i+1))
       type (type_series), intent(in) :: ser
+      integer,            intent(in) :: i
       real(rk),           intent(in) :: x
-      real(rk) :: f(size(ser%v, 1)), vx(size(ser%v, 1)), w
-      integer :: i
-      f = 0.0_rk
-      if (ser%nt == 1 .or. x <= ser%t(1)) then
-         f = ser%v(:, 1)*(x - ser%t(1))
+      real(rk) :: v(size(ser%v, 1)), w
+      w = (x - ser%t(i))/(ser%t(i+1) - ser%t(i))
+      v = (1.0_rk - w)*ser%v(:, i) + w*ser%v(:, i+1)
+   end function
+
+   function segment_average(ser, ta, tb) result(avg)
+      type (type_series), intent(in) :: ser
+      real(rk),           intent(in) :: ta, tb
+      real(rk) :: avg(size(ser%v, 1)), x0, x1
+      integer :: i, lo, hi, mid, n
+      n = ser%nt
+      avg = 0.0_rk
+      if (n == 1) then
+         avg = ser%v(:, 1)
          return
       end if
-      do i = 1, ser%nt - 1
-         if (x <= ser%t(i+1)) then
-            w = (x - ser%t(i))/(ser%t(i+1) - ser%t(i))
-            vx = (1.0_rk - w)*ser%v(:, i) + w*ser%v(:, i+1)
-            f = f + 0.5_rk*(ser%v(:, i) + vx)*(x - ser%t(i))
-            return
-         end if
-         f = f + 0.5_rk*(ser%v(:, i) + ser%v(:, i+1))*(ser%t(i+1) - ser%t(i))
-      end do
-      f = f + ser%v(:, ser%nt)*(x - ser%t(ser%nt))
-   end function antiderivative
+      ! constant before the first knot
+      if (ta < ser%t(1)) avg = avg + ser%v(:, 1)*(min(tb, ser%t(1)) - ta)
+      ! constant after the last knot
+      if (tb > ser%t(n)) avg = avg + ser%v(:, n)*(tb - max(ta, ser%t(n)))
+      if (tb > ser%t(1) .and. ta < ser%t(n)) then
+         ! first segment: largest i with t(i) <= max(ta, t(1))
+         lo = 1; hi = n - 1
+         x0 = max(ta, ser%t(1))
+         do while (lo < hi)
+            mid = (lo + hi + 1)/2
+            if (ser%t(mid) <= x0) then
+               lo = mid
+            else
+               hi = mid - 1
+            end if
+         end do
+         do i = lo, n - 1
+            x0 = max(ta, ser%t(i))
+            x1 = min(tb, ser%t(i+1))
+            if (x1 > x0) avg = avg + 0.5_rk*(value_at(ser, i, x0) + value_at(ser, i, x1))*(x1 - x0)
+            if (ser%t(i+1) >= tb) exit
+         end do
+      end if
+      avg = avg/(tb - ta)
+   end function segment_average
+   !<--- jsasaki 2026-11-22
 
 end module box_bc
