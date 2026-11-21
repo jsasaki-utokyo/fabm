@@ -102,10 +102,9 @@ def write_operator(path, area, kbot, links, qab, qba, wup, wdn, kc, qriv, river_
         for name, val in (("swrad", 200.0), ("wind", 5.0), ("taub", 0.05), ("tair", 15.0), ("pair", 101325.0)):
             v = nc.createVariable(name, "f8", ("rec", "box")); v[:] = val
         v = nc.createVariable("vol_resid", "f8", ("rec", "box", "layer")); v[:] = 0.0
-        if wctol is not None:
-            v = nc.createVariable("q_wctol", "f8", ("rec", "box")); v[:] = wctol
-        if handover is not None:
-            v = nc.createVariable("q_handover", "f8", ("rec", "box", "layer")); v[:] = handover
+        # mandatory budget terms of the format (2026-11-22); zero unless given
+        v = nc.createVariable("q_wctol", "f8", ("rec", "box")); v[:] = 0.0 if wctol is None else wctol
+        v = nc.createVariable("q_handover", "f8", ("rec", "box", "layer")); v[:] = 0.0 if handover is None else handover
         nc.fvcom_commit = "synthetic"
         nc.ledger_file = "none"
         nc.partition_file = "none"

@@ -161,11 +161,10 @@ contains
       id_taub = varid(ncid, 'taub')
       id_tair = varid(ncid, 'tair')
       id_pair = varid(ncid, 'pair')
-      ! jsasaki 2026-11-22: review r1 #8: optional volume corrections (volume budget closes only with them)
-      if (nf90_inq_varid(ncid, 'q_wctol', id_wctol) /= nf90_noerr) id_wctol = -1
-      if (nf90_inq_varid(ncid, 'q_handover', id_hand) /= nf90_noerr) id_hand = -1
-      if (id_wctol /= -1) call logmsg('operator: q_wctol read (bed WCTOL volume into the bottom layer)')
-      if (id_hand /= -1) call logmsg('operator: q_handover read (D-DTFA hand-over volume)')
+      ! jsasaki 2026-11-22: review r1 #8: volume corrections q_wctol, q_handover are mandatory budget terms of the
+      ! format (2026-11-22); an operator without them is refused (its volumes would not close)
+      id_wctol = varid(ncid, 'q_wctol')
+      id_hand = varid(ncid, 'q_handover')
       ! jsasaki 2026-11-22: review r1 #1: tolerance from the floating-point spacing of the operator times
       time_tol = 64.0_rk*spacing(max(abs(rec_time(1)), abs(rec_time(nrec+1)), 1.0_rk))
 
