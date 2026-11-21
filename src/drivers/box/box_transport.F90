@@ -14,16 +14,20 @@ module box_transport
 
    use box_shared
    use box_operator, only: load_record, record_of_time, check_volume_drift
-   use box_bc, only: c_obc, c_riv, obc_zero_gradient, riv_zero_gradient, update_bc
+   ! jsasaki 2026-11-22: review r1 #7: sub-step averaged boundary concentrations
+   use box_bc, only: c_obc, c_riv, obc_zero_gradient, riv_zero_gradient, update_bc, update_bc_avg
 
    implicit none
 
    private
    public transport_interval, sinking_step, init_transport
-   public tbud_river, tbud_obc_in, tbud_obc_out, tbud_pe, n_substeps_total, n_pieces_total, n_retries_total, max_substeps_used
+   ! jsasaki 2026-11-22: review r1 #8, #11: tbud_vc (volume corrections); all budgets per box (nbox, nvar)
+   public tbud_river, tbud_obc_in, tbud_obc_out, tbud_pe, tbud_vc, n_substeps_total, n_pieces_total, n_retries_total, max_substeps_used
 
    logical,  allocatable :: pe_carries_conc(:)          ! FABM no_precipitation_dilution
-   real(rk), allocatable :: tbud_river(:), tbud_obc_in(:), tbud_obc_out(:), tbud_pe(:)   ! domain mass, per variable
+   ! jsasaki 2026-11-22: review r1 #11: boundary mass per box and variable (domain = sum over boxes)
+   real(rk), allocatable :: tbud_river(:,:), tbud_obc_in(:,:), tbud_obc_out(:,:), tbud_pe(:,:), tbud_vc(:,:)
+   logical :: any_pe_conc = .false.
    integer(kind=8) :: n_substeps_total = 0, n_pieces_total = 0, n_retries_total = 0
    integer :: max_substeps_used = 0
    character(len=16) :: hclosure = 'net', vclosure = 'twoway'
@@ -38,9 +42,13 @@ contains
       character(len=*), intent(in) :: closure, vertical_closure
       real(rk),         intent(in) :: max_courant
       integer,          intent(in) :: max_substeps
-      allocate(pe_carries_conc(n_int), tbud_river(n_int), tbud_obc_in(n_int), tbud_obc_out(n_int), tbud_pe(n_int))
+      !---> jsasaki 2026-11-22: review r1 #11: per-box budgets; #4: whether any tracer carries concentration with P-E
+      allocate(pe_carries_conc(n_int), tbud_river(nbox, n_int), tbud_obc_in(nbox, n_int), tbud_obc_out(nbox, n_int), &
+               tbud_pe(nbox, n_int), tbud_vc(nbox, n_int))
       pe_carries_conc = no_precipitation_dilution
-      tbud_river = 0.0_rk; tbud_obc_in = 0.0_rk; tbud_obc_out = 0.0_rk; tbud_pe = 0.0_rk
+      any_pe_conc = any(pe_carries_conc)
+      tbud_river = 0.0_rk; tbud_obc_in = 0.0_rk; tbud_obc_out = 0.0_rk; tbud_pe = 0.0_rk; tbud_vc = 0.0_rk
+      !<--- jsasaki 2026-11-22
       hclosure = closure
       vclosure = vertical_closure
       courant = max_courant
@@ -56,16 +64,25 @@ contains
       integer :: r
       t = t0
       t1 = t0 + dt
-      do while (t < t1 - 1.0e-9_rk*max(1.0_rk, abs(t1)))
+      !---> jsasaki 2026-11-22: review r1 #1: split at the actual record boundaries with a tolerance from the
+      ! floating-point spacing of the times (the relative 1e-9 was 5 s at the 1858 epoch and dropped time)
+      do while (t < t1 - time_tol)
          r = record_of_time(t)
-         if (r < nrec .and. rec_time(r+1) <= t + 1.0e-9_rk*max(1.0_rk, abs(t))) r = r + 1
          call load_record(r)
-         if (abs(t - rec_time(r)) <= 1.0e-9_rk*max(1.0_rk, abs(t))) call check_volume_drift()
-         call update_bc(t)
+         if (abs(t - rec_time(r)) <= time_tol) call check_volume_drift(r)
          te = min(t1, rec_time(r+1))
-         call transport_piece(te - t, nvar, c)
+         if (te - t <= time_tol) then
+            t = te
+            cycle
+         end if
+         call transport_piece(t, te - t, nvar, c)
          t = te
       end do
+      ! the final boundary as well
+      r = record_of_time(t1)
+      if (abs(t1 - rec_time(r)) <= time_tol) call check_volume_drift(r)
+      if (r == nrec .and. abs(t1 - rec_time(nrec+1)) <= time_tol) call check_volume_drift(nrec+1)
+      !<--- jsasaki 2026-11-22
    end subroutine
 
    subroutine effective_rates(fa, fb, up, dn)
@@ -91,14 +108,16 @@ contains
       end if
    end subroutine
 
-   subroutine transport_piece(tau, nvar, c)
-      real(rk), intent(in)    :: tau
+   ! jsasaki 2026-11-22: review r1 #4 #7 #8 #11: piece start time for averaged boundary concentrations, evaporation
+   ! and volume corrections in the outflow bound, per-box budgets
+   subroutine transport_piece(tp, tau, nvar, c)
+      real(rk), intent(in)    :: tp, tau
       integer,  intent(in)    :: nvar
       real(rk), intent(inout) :: c(nlayer, nbox, nvar)
       real(rk) :: fa(nlink), fb(nlink), up(size(rw_up,1), nbox), dn(size(rw_up,1), nbox)
       real(rk) :: out(nlayer, nbox), cmax
       real(rk), allocatable :: c_save(:,:,:), v_save(:,:)
-      real(rk) :: br(nvar), bi(nvar), bo(nvar), bp(nvar)
+      real(rk), allocatable :: br(:,:), bi(:,:), bo(:,:), bp(:,:), bv(:,:)
       integer :: nsub, isub, l, a, ka, bb, kk, i, k, b
       logical :: ok
 
@@ -118,6 +137,15 @@ contains
             if (rq_river(k, i) < 0.0_rk) out(k, b) = out(k, b) - rq_river(k, i)
          end do
       end do
+      do b = 1, nbox
+         ! evaporation removes mass of the tracers that carry their concentration with P-E (#4)
+         if (any_pe_conc .and. rq_pe(b) < 0.0_rk) out(nlayer, b) = out(nlayer, b) - rq_pe(b)
+         ! negative volume corrections remove water with the cell's concentration (#8)
+         if (rq_wctol(b) < 0.0_rk) out(kb(b), b) = out(kb(b), b) - rq_wctol(b)
+         do k = kb(b), nlayer
+            if (rq_hand(k, b) < 0.0_rk) out(k, b) = out(k, b) - rq_hand(k, b)
+         end do
+      end do
       cmax = 0.0_rk
       do b = 1, nbox
          do k = kb(b), nlayer
@@ -127,15 +155,18 @@ contains
       nsub = max(1, ceiling(cmax/courant))
 
       allocate(c_save(nlayer, nbox, nvar), v_save(nlayer, nbox))
+      allocate(br(nbox, nvar), bi(nbox, nvar), bo(nbox, nvar), bp(nbox, nvar), bv(nbox, nvar))
       c_save = c
       v_save = vol
       do
          if (nsub > nsub_max) call fatal('transport_piece', 'no admissible transport sub-step: the number of '// &
             'sub-steps exceeds max_substeps (volume would become non-positive?)')
-         br = 0.0_rk; bi = 0.0_rk; bo = 0.0_rk; bp = 0.0_rk
+         br = 0.0_rk; bi = 0.0_rk; bo = 0.0_rk; bp = 0.0_rk; bv = 0.0_rk
          ok = .true.
          do isub = 1, nsub
-            call substep(tau/nsub, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, ok)
+            ! the prescribed river/OBC concentrations averaged over this sub-step (#7)
+            call update_bc_avg(tp + (isub - 1)*(tau/nsub), tp + isub*(tau/nsub))
+            call substep(tau/nsub, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, ok)
             if (.not. ok) exit
          end do
          if (ok) exit
@@ -148,6 +179,7 @@ contains
       tbud_obc_in = tbud_obc_in + bi
       tbud_obc_out = tbud_obc_out + bo
       tbud_pe = tbud_pe + bp
+      tbud_vc = tbud_vc + bv
       n_substeps_total = n_substeps_total + nsub
       n_pieces_total = n_pieces_total + 1
       max_substeps_used = max(max_substeps_used, nsub)
@@ -156,12 +188,13 @@ contains
       end do
    end subroutine transport_piece
 
-   subroutine substep(dt, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, ok)
+   ! jsasaki 2026-11-22: review r1 #8 #11: volume corrections (bv) and per-box budgets
+   subroutine substep(dt, nvar, c, fa, fb, up, dn, out, br, bi, bo, bp, bv, ok)
       real(rk), intent(in)    :: dt
       integer,  intent(in)    :: nvar
       real(rk), intent(inout) :: c(nlayer, nbox, nvar)
       real(rk), intent(in)    :: fa(nlink), fb(nlink), up(:,:), dn(:,:), out(nlayer, nbox)
-      real(rk), intent(inout) :: br(nvar), bi(nvar), bo(nvar), bp(nvar)
+      real(rk), intent(inout) :: br(nbox, nvar), bi(nbox, nvar), bo(nbox, nvar), bp(nbox, nvar), bv(nbox, nvar)
       logical,  intent(inout) :: ok
       real(rk) :: dv(nlayer, nbox), dm(nlayer, nbox, nvar), vn(nlayer), f, cext, q
       real(rk) :: lo(nlayer), di(nlayer), upc(nlayer), cp(nlayer), den(nlayer), rhs(nlayer)
@@ -198,8 +231,8 @@ contains
                   cext = c_obc(l, j)
                end if
                dm(ka, a, j) = dm(ka, a, j) + dt*((fb(l) + rh_exch(l))*cext - (fa(l) + rh_exch(l))*c(ka, a, j))
-               bi(j) = bi(j) + dt*(fb(l) + rh_exch(l))*cext
-               bo(j) = bo(j) + dt*(fa(l) + rh_exch(l))*c(ka, a, j)
+               bi(a, j) = bi(a, j) + dt*(fb(l) + rh_exch(l))*cext   ! jsasaki 2026-11-22: review r1 #11: per box
+               bo(a, j) = bo(a, j) + dt*(fa(l) + rh_exch(l))*c(ka, a, j)
             end do
          end if
       end do
@@ -216,7 +249,7 @@ contains
                   f = dt*q*c_riv(i, j)
                end if
                dm(k, b, j) = dm(k, b, j) + f
-               br(j) = br(j) + f
+               br(b, j) = br(b, j) + f   ! jsasaki 2026-11-22: review r1 #11: per box
             end do
          end do
       end do
@@ -228,10 +261,27 @@ contains
             if (pe_carries_conc(j)) then
                f = dt*q*c(nlayer, b, j)
                dm(nlayer, b, j) = dm(nlayer, b, j) + f
-               bp(j) = bp(j) + f
+               bp(b, j) = bp(b, j) + f   ! jsasaki 2026-11-22: review r1 #11: per box
             end if
          end do
       end do
+      !---> jsasaki 2026-11-22: review r1 #8: volume corrections of the operator (WCTOL into the bottom layer,
+      ! D-DTFA hand-over); they move water with the receiving cell's own concentration (concentration-preserving,
+      ! like the FVCOM tracer update they correct), booked as their own budget term
+      do b = 1, nbox
+         do k = kb(b), nlayer
+            q = rq_hand(k, b)
+            if (k == kb(b)) q = q + rq_wctol(b)
+            if (q == 0.0_rk) cycle
+            dv(k, b) = dv(k, b) + dt*q
+            do j = 1, nvar
+               f = dt*q*c(k, b, j)
+               dm(k, b, j) = dm(k, b, j) + f
+               bv(b, j) = bv(b, j) + f
+            end do
+         end do
+      end do
+      !<--- jsasaki 2026-11-22
 
       ! explicit result in mass coordinates; then the implicit vertical solve per box column
       do b = 1, nbox

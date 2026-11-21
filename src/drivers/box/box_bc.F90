@@ -16,7 +16,8 @@ module box_bc
    implicit none
 
    private
-   public init_bc, update_bc, c_obc, c_riv, obc_zero_gradient, riv_zero_gradient
+   ! jsasaki 2026-11-22: review r1 #7: update_bc_avg (time average over a transport sub-step)
+   public init_bc, update_bc, update_bc_avg, c_obc, c_riv, obc_zero_gradient, riv_zero_gradient
 
    real(rk), allocatable :: c_obc(:,:)   ! (nlink, n_int); only OBC links are used
    real(rk), allocatable :: c_riv(:,:)   ! (nriver, n_int)
@@ -234,5 +235,48 @@ contains
          end associate
       end do
    end subroutine update_bc
+
+   subroutine update_bc_avg(ta, tb)
+      ! time average of every prescribed series over [ta, tb] (piecewise linear between knots, constant beyond
+      ! the ends), so that a sub-step injects the mass of the prescribed history, not of its start value
+      real(rk), intent(in) :: ta, tb
+      integer :: s
+      if (.not. tb > ta) then
+         call update_bc(ta)
+         return
+      end if
+      do s = 1, nseries
+         associate (ser => series(s))
+            if (ser%is_obc) then
+               c_obc(:, ser%ivar) = (antiderivative(ser, tb) - antiderivative(ser, ta))/(tb - ta)
+            else
+               c_riv(:, ser%ivar) = (antiderivative(ser, tb) - antiderivative(ser, ta))/(tb - ta)
+            end if
+         end associate
+      end do
+   end subroutine update_bc_avg
+
+   function antiderivative(ser, x) result(f)
+      ! integral of the series from its first knot to x (negative for x before it)
+      type (type_series), intent(in) :: ser
+      real(rk),           intent(in) :: x
+      real(rk) :: f(size(ser%v, 1)), vx(size(ser%v, 1)), w
+      integer :: i
+      f = 0.0_rk
+      if (ser%nt == 1 .or. x <= ser%t(1)) then
+         f = ser%v(:, 1)*(x - ser%t(1))
+         return
+      end if
+      do i = 1, ser%nt - 1
+         if (x <= ser%t(i+1)) then
+            w = (x - ser%t(i))/(ser%t(i+1) - ser%t(i))
+            vx = (1.0_rk - w)*ser%v(:, i) + w*ser%v(:, i+1)
+            f = f + 0.5_rk*(ser%v(:, i) + vx)*(x - ser%t(i))
+            return
+         end if
+         f = f + 0.5_rk*(ser%v(:, i) + ser%v(:, i+1))*(ser%t(i+1) - ser%t(i))
+      end do
+      f = f + ser%v(:, ser%nt)*(x - ser%t(ser%nt))
+   end function antiderivative
 
 end module box_bc

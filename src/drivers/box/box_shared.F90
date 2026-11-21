@@ -40,6 +40,8 @@ module box_shared
    integer :: ref_year = 1970, ref_month = 1, ref_day = 1
    real(rk) :: ref_seconds = 0.0_rk         ! seconds of day of the reference date
    integer :: current_rec = 0               ! record held in the rate arrays below
+   ! jsasaki 2026-11-22: review r1 #1: time tolerance from the spacing of the operator times (epoch 1858: 5e9 s)
+   real(rk) :: time_tol = 1.0e-6_rk
 
    ! --- forcing of the current record, as RATES (m3 s-1) in slot order --------------------------------------------
    real(rk), allocatable :: rq_ab(:), rq_ba(:)            ! (nlink)
@@ -47,6 +49,9 @@ module box_shared
    real(rk), allocatable :: rkc(:,:)                      ! (nlayer-1, nbox) conductance m3 s-1
    real(rk), allocatable :: rq_river(:,:)                 ! (nlayer, nriver)
    real(rk), allocatable :: rq_pe(:)                      ! (nbox)
+   ! jsasaki 2026-11-22: review r1 #8: optional volume corrections of boxtool 0.2 (zero when absent)
+   real(rk), allocatable :: rq_wctol(:)                   ! (nbox) into the bottom slot
+   real(rk), allocatable :: rq_hand(:,:)                  ! (nlayer, nbox)
    real(rk), allocatable :: rh_exch(:)                    ! (nlink) optional exchange conductance m3 s-1
    ! environment of the current record
    real(rk), allocatable, target :: temp(:,:), salt(:,:), rho(:,:)       ! (nlayer, nbox)

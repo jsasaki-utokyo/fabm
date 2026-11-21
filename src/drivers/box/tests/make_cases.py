@@ -26,7 +26,7 @@ REC = 3600.0
 
 
 def write_operator(path, area, kbot, links, qab, qba, wup, wdn, kc, qriv, river_box, qpe, vol0, nrec,
-                   temp=15.0, salt=30.0):
+                   temp=15.0, salt=30.0, ref=REF, t0=0.0, wctol=None, handover=None):
     """links: list of (box_a, layer_a, box_b, layer_b), 1-based, box_b = 0 for OBC.
     qab/qba (nrec, nlink), wup/wdn/kc (nrec, nbox, nlayer+1), qriv (nrec, nriver, nlayer), qpe (nrec, nbox),
     vol0 (nbox, nlayer); all flows are integrals over a record (m3)."""
@@ -49,6 +49,11 @@ def write_operator(path, area, kbot, links, qab, qba, wup, wdn, kc, qriv, river_
         for ri in range(nriver):
             dv[river_box[ri] - 1, :] += qriv[r, ri, :]
         dv[:, 0] += qpe[r, :]
+        if wctol is not None:
+            for bx in range(nbox):
+                dv[bx, kbot[bx] - 1] += wctol[r, bx]
+        if handover is not None:
+            dv += handover[r]
         vol[r + 1] = vol[r] + dv
     for bx in range(nbox):
         vol[:, bx, kbot[bx]:] = 0.0
@@ -83,7 +88,7 @@ def write_operator(path, area, kbot, links, qab, qba, wup, wdn, kc, qriv, river_
         for ri in range(nriver):
             s = f"river{ri + 1}".ljust(16)
             v[ri, :] = np.array(list(s), dtype="S1")
-        t = nc.createVariable("time", "f8", ("time",)); t.units = REF; t[:] = np.arange(nrec + 1) * REC
+        t = nc.createVariable("time", "f8", ("time",)); t.units = ref; t[:] = t0 + np.arange(nrec + 1) * REC
         v = nc.createVariable("volume", "f8", ("time", "box", "layer")); v[:] = vol
         v = nc.createVariable("q_ab", "f8", ("rec", "link")); v[:] = qab
         v = nc.createVariable("q_ba", "f8", ("rec", "link")); v[:] = qba
@@ -97,6 +102,10 @@ def write_operator(path, area, kbot, links, qab, qba, wup, wdn, kc, qriv, river_
         for name, val in (("swrad", 200.0), ("wind", 5.0), ("taub", 0.05), ("tair", 15.0), ("pair", 101325.0)):
             v = nc.createVariable(name, "f8", ("rec", "box")); v[:] = val
         v = nc.createVariable("vol_resid", "f8", ("rec", "box", "layer")); v[:] = 0.0
+        if wctol is not None:
+            v = nc.createVariable("q_wctol", "f8", ("rec", "box")); v[:] = wctol
+        if handover is not None:
+            v = nc.createVariable("q_handover", "f8", ("rec", "box", "layer")); v[:] = handover
         nc.fvcom_commit = "synthetic"
         nc.ledger_file = "none"
         nc.partition_file = "none"
@@ -149,6 +158,74 @@ YAML2 = """instances:
       conserved: true
     initialization:
       c: 1.0
+"""
+
+EPOCH_REF = "seconds since 1858-11-17 00:00:00"
+EPOCH_T0 = 5084521200.0     # 2020-01-01 as in the Tokyo Bay operators
+
+
+def epoch_date(t):
+    import datetime
+    d = datetime.datetime(1858, 11, 17) + datetime.timedelta(seconds=float(t))
+    return d.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# two-column fixture with analytic FABM sources (review r1 #13): relaxation -lambda*a (uniform a stays uniform
+# through transport), constant surface flux into s, external bottom flux into bf, a benthic predator moving prey
+# (pelagic) into a bed state and waste (pelagic), and a surface sink that drives r below zero (signed repair)
+YAML_FIXTURE = """instances:
+  zero:
+    model: interior_constant
+    parameters:
+      value: 0.0
+  a:
+    model: bb/passive
+    parameters:\n      conserved: true
+    initialization:\n      c: 2.0
+  a_decay:
+    model: interior_relaxation
+    coupling:\n      original: a/c\n      target: zero/data
+    parameters:\n      rate: 1.0e-4
+  s:
+    model: bb/passive
+    parameters:\n      conserved: true
+    initialization:\n      c: 1.0
+  s_flux:
+    model: constant_surface_flux
+    coupling:\n      target: s/c
+    parameters:\n      flux: 1.0e-3
+  bf:
+    model: bb/passive
+    parameters:\n      conserved: true
+    initialization:\n      c: 1.0
+  fb:
+    model: horizontal_constant
+    parameters:\n      value: 2.0e-3
+  bf_flux:
+    model: external_bottom_flux
+    coupling:\n      target: bf/c\n      flux: fb/data
+  prey:
+    model: bb/passive
+    initialization:\n      c: 5.0
+  waste:
+    model: bb/passive
+    initialization:\n      c: 0.0
+  pred:
+    model: examples/benthic_predator
+    coupling:\n      prey: prey/c\n      waste: waste/c
+    parameters:\n      g_max: 1.0\n      K: 1.0\n      h: 0.05
+    initialization:\n      bm: 0.5
+"""
+
+YAML_REPAIR = """instances:
+  r:
+    model: bb/passive
+    parameters:\n      conserved: true
+    initialization:\n      c: 0.01
+  r_sink:
+    model: constant_surface_flux
+    coupling:\n      target: r/c
+    parameters:\n      flux: -1.0e-4
 """
 
 YAML_SINK = """instances:
@@ -298,6 +375,72 @@ def main(out):
     write_operator(out / "sinking.nc", np.array([A]), [N], [], np.zeros((nrec4, 0)), np.zeros((nrec4, 0)), w0, w0, w0,
                    np.zeros((nrec4, 0, N)), [], np.zeros((nrec4, 1)), volc, nrec4)
     (out / "sinking.nml").write_text(nml("sinking", "sinking.nc", "sink.yaml"))
+    # ================================================================ review r1 #13 (2026-11-22): coupling cases
+    # Tokyo Bay epoch (seconds since 1858: times ~5e9 s) and a step of 73 s that does not divide the record
+    epoch_ref, epoch_t0 = EPOCH_REF, EPOCH_T0
+    dt73 = 73.0
+
+    # ---------------------------------------------------------------- epoch73: closed3x4 + volume corrections
+    nrec = 48
+    qab, qba, wup, wdn, kc = random_flows(rng, nrec, links, nbox, nlayer, kbot, vol0, 0.3, 0.01)
+    wct = rng.uniform(-1, 1, (nrec, nbox)) * 1.0e-4 * vol0[:, 0].min()
+    hnd = np.zeros((nrec, nbox, nlayer))
+    for bx in range(nbox):
+        hnd[:, bx, :kbot[bx]] = rng.uniform(-1, 1, (nrec, kbot[bx])) * 1.0e-4 * vol0[bx, 0]
+    write_operator(out / "epoch73.nc", area, kbot, links, qab, qba, wup, wdn, kc, z, [], np.zeros((nrec, nbox)),
+                   vol0, nrec, ref=epoch_ref, t0=epoch_t0, wctol=wct, handover=hnd)
+    n73 = int(nrec * REC // dt73)
+    (out / "epoch73.nml").write_text(nml("epoch73", "epoch73.nc", "passive2.yaml",
+        extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + n73 * dt73)}'\n closure = 'twoway'\n"
+                  " init_file = 'closed3x4_init.nc'", output_interval=n73 * dt73))
+
+    # ---------------------------------------------------------------- fixture: two columns, analytic FABM sources
+    # unequal areas, thicknesses and bottom indices; exchange flows between the columns; 73 s steps
+    areaf = np.array([1.0e6, 3.0e6])
+    volf = np.array([[1.0, 2.0, 3.0], [2.0, 4.0, 0.0]]) * areaf[:, None]
+    kbf = [3, 2]
+    lkf = [(1, 1, 2, 1), (1, 2, 2, 2)]
+    nrecf = 6
+    qab = np.zeros((nrecf, 2)); qba = np.zeros((nrecf, 2))
+    for li in range(2):
+        e = 0.2 * volf[0, li]
+        qab[:, li] = e
+        qba[:, li] = e
+    wup = np.zeros((nrecf, 2, 4)); wdn = np.zeros_like(wup); kcf = np.zeros_like(wup)
+    wup[:, 0, 1:3] = 0.1 * volf[0, 0]; wdn[:, 0, 1:3] = 0.1 * volf[0, 0]
+    kcf[:, 1, 1] = 0.05 * volf[1, 0]
+    write_operator(out / "fixture.nc", areaf, kbf, lkf, qab, qba, wup, wdn, kcf, np.zeros((nrecf, 0, 3)), [],
+                   np.zeros((nrecf, 2)), volf, nrecf, ref=epoch_ref, t0=epoch_t0)
+    (out / "fixture.yaml").write_text(YAML_FIXTURE)
+    (out / "repair.yaml").write_text(YAML_REPAIR)
+    nf = int(nrecf * REC // dt73)
+    for ode in (1, 3):
+        (out / f"fixture_ode{ode}.nml").write_text(nml(f"fixture_ode{ode}", "fixture.nc", "fixture.yaml",
+            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nf * dt73)}'\n ode_method = {ode}\n"
+                      " adaptive_dt = .true.\n repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'",
+            output_interval=dt73 * 10))
+
+    (out / "repair.nml").write_text(nml("repair", "fixture.nc", "repair.yaml",
+        extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nf * dt73)}'\n adaptive_dt = .true.\n"
+                  " repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'", output_interval=dt73 * 10))
+
+    # ---------------------------------------------------------------- bc_ramp: OBC concentration rising 0 -> 1
+    Ab, Vb, Q = 1.0e6, 5.0e6, 100.0
+    lkb = [(1, 1, 0, 0)]
+    nrecb = 2
+    qab = np.full((nrecb, 1), Q * REC); qba = np.full((nrecb, 1), Q * REC)
+    w0 = np.zeros((nrecb, 1, 2))
+    write_operator(out / "bc_ramp.nc", np.array([Ab]), [1], lkb, qab, qba, w0, w0, w0, np.zeros((nrecb, 0, 1)), [],
+                   np.zeros((nrecb, 1)), np.array([[Vb]]), nrecb)
+    with Dataset(out / "bc_ramp_bc.nc", "w") as nc:
+        nc.createDimension("bc_time", 2)
+        t = nc.createVariable("bc_time", "f8", ("bc_time",)); t.units = REF; t[:] = [0.0, REC]
+        v = nc.createVariable("tr1_c_obc", "f8", ("bc_time",)); v[:] = [0.0, 1.0]
+    (out / "bc_ramp.nml").write_text(nml("bc_ramp", "bc_ramp.nc", "passive2.yaml",
+        extra_run="closure = 'twoway'\n max_courant = 0.05\n bc_file = 'bc_ramp_bc.nc'\n init_file = 'bc_ramp_init.nc'",
+        bc="obc_names = 'tr2_c'\n obc_values = 1.0"))
+    write_init(out / "bc_ramp_init.nc", {"tr1_c": np.zeros((1, 1))}, 1, 1)
+
     print("cases written to", out)
 
 

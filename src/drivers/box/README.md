@@ -17,19 +17,24 @@ flows and the environment, recorded from an FVCOM run and aggregated by `boxtool
 
 ## Time step (per biological step `dt_bio`, seconds)
 
-1. **Transport** (`box_transport.F90`), split at record boundaries, flows piecewise constant per record:
+1. **Transport** (`box_transport.F90`), split at record boundaries (every biological step is split at record
+   boundaries, so transport, sinking and FABM each use the forcing of their record; river/OBC concentrations are
+   averaged over each sub-step), flows piecewise constant per record:
    explicit donor-cell horizontal fluxes on `q_ab`/`q_ba` (closure `net` per record or `twoway`), optional
    paired exchange `H_IJ (C_J − C_I)`, rivers × river concentration, P−E as fresh water, OBC inflow ×
    prescribed external concentration and outflow × box concentration; then per column an implicit
    solve of upwind vertical advection (`w_up`, `w_down`, closure selectable) and diffusion (`kcond`).
-   Volumes are integrated from the same flows. The number of sub-steps starts from `max_courant` and is
+   Volumes are integrated from the same flows, including the optional operator corrections `q_wctol` (bed WCTOL,
+   into the bottom layer) and `q_handover` (D−DTFA), which move water at the cell's own concentration. The number of sub-steps starts from `max_courant` and is
    doubled until every sub-step has a non-negative explicit diagonal (`V − dt·outflow ≥ 0`) and positive
    volumes, so positivity is guaranteed and mass is conserved to round-off.
 2. **Sinking**: FABM vertical velocities, implicit upwind, zero flux through the surface and the bed (ERSEM
    deposits in its own bottom routine).
 3. **FABM**: `prepare_inputs` (light inside ERSEM), surface, bottom (into the bottom cell / thickness) and
-   interior sources; ODE scheme from GOTM's template (`ode_method` 1 Euler, 2 RK2, 3 RK4, 4–11 Patankar
-   family; Patankar uses production/destruction matrices, surface fluxes enter the diagonal). FABM's rates
+   interior sources; ODE scheme from GOTM's template (`ode_method` 1 Euler, 2 RK2, 3 RK4; FABM gets each
+   stage's true time, and a stage state that is not admissible rejects the trial). The Patankar schemes (4–11)
+   are refused at start-up: ERSEM provides no production/destruction matrices and FABM's defaults would omit
+   interior and bed reactions. FABM's rates
    are per second and are integrated with `dt` in seconds; the host never applies a per-day scale.
    Validity policy of the 0-D driver: with `adaptive_dt` an invalid or non-finite state is rejected and
    the step retried at dt/2 (recursively, down to `min_dt_fraction`); clipping (`repair_state`) happens
@@ -39,8 +44,9 @@ flows and the environment, recorded from an FVCOM run and aggregated by `boxtool
    `bottom_cell_volume`, `bed_area`, `interior_index`, `bottom_cell_value`, `set_bottom_cell_value`) and a
    no-op `benthic_step(dt, t, ok)` called every `benthic_interval` steps when a benthic model is selected.
 5. **Budgets** per box and for the domain for every FABM conserved quantity (interior × volume + bed and
-   surface × area), with cumulative river, OBC in/out, P−E, transport change, sinking change, FABM-step
-   change, surface and bottom net sources (first-stage rates, exact for Euler) and repairs.
+   surface × area): cumulative river, OBC in/out, P−E, operator volume corrections, transport change, sinking
+   change, FABM-step change, surface and bottom net sources (stage-weighted rates of accepted steps) and signed
+   repairs (only finite states are repaired).
 
 Environment linked to FABM: `temperature`, `practical_salinity`, `density`, `cell_thickness`
 (= volume/area), `depth`, `pressure`, `surface_downwelling_shortwave_flux`, `wind_speed`,

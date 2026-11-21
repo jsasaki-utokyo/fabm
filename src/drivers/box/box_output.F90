@@ -10,21 +10,34 @@ module box_output
 
    private
    public init_output, write_output, close_output
-   public bud_total0, bud_river, bud_obc_in, bud_obc_out, bud_transport, bud_sinking, bud_bio, bud_surface, &
-          bud_bottom, bud_repair, bud_pe
+   !---> jsasaki 2026-11-22: review r1 #11: budget terms per box and conserved quantity; domain = sum over boxes
+   public bud, bud_total0, nterm, term_names, it_river, it_obc_in, it_obc_out, it_pe, it_vcorr, it_transport, &
+          it_sinking, it_bio, it_surface, it_bottom, it_repair
+   integer, parameter :: nterm = 11
+   integer, parameter :: it_river = 1, it_obc_in = 2, it_obc_out = 3, it_pe = 4, it_vcorr = 5, it_transport = 6, &
+                         it_sinking = 7, it_bio = 8, it_surface = 9, it_bottom = 10, it_repair = 11
+   character(len=16), parameter :: term_names(nterm) = [character(len=16) :: 'river', 'obc_in', 'obc_out', 'pe', &
+      'vcorr', 'transport_change', 'sinking_change', 'bio_change', 'surface_flux', 'bottom_flux', 'repair']
+   character(len=128), parameter :: term_long(nterm) = [character(len=128) :: 'cumulative river input', &
+      'cumulative open-boundary inflow', 'cumulative open-boundary outflow', &
+      'cumulative P-E input (no_precipitation_dilution)', &
+      'cumulative operator volume corrections (q_wctol, q_handover) at the cell concentration', &
+      'cumulative change during transport (= river + obc_in - obc_out + pe + vcorr + internal exchange)', &
+      'cumulative change during sinking (0)', 'cumulative change during the FABM step', &
+      'cumulative net surface source (stage-weighted rates of accepted steps)', &
+      'cumulative net bottom source incl. pelagic exchange (stage-weighted rates of accepted steps)', &
+      'cumulative signed amount created by repairs']
+   integer, allocatable :: v_cq_box(:), v_cq_tot(:), v_dom(:,:), v_box(:,:)
+   logical :: budgets = .true.
+   real(rk), allocatable :: bud(:,:,:)      ! (nbox, ncq, nterm), units of the quantity * m3
+   real(rk), allocatable :: bud_total0(:)   ! (ncq) domain totals at the start
+   !<--- jsasaki 2026-11-22
 
    real(rk), parameter :: fill = -1.0e30_rk
    integer :: ncid = -1, irec = 0
    integer :: d_time, d_box, d_layer
    integer :: v_time, v_vol, v_temp, v_salt, v_thick
    integer, allocatable :: v_state(:), v_diag_int(:), v_diag_hz(:)
-   integer, allocatable :: v_cq_box(:), v_cq_tot(:), v_cq_river(:), v_cq_obc_in(:), v_cq_obc_out(:), &
-                           v_cq_tr(:), v_cq_sink(:), v_cq_bio(:), v_cq_sf(:), v_cq_bf(:), v_cq_rep(:), v_cq_pe(:)
-   logical :: budgets = .true.
-
-   ! cumulative domain budget terms per conserved quantity (units of the quantity * m3)
-   real(rk), allocatable :: bud_total0(:), bud_river(:), bud_obc_in(:), bud_obc_out(:), bud_pe(:), bud_transport(:), &
-                            bud_sinking(:), bud_bio(:), bud_surface(:), bud_bottom(:), bud_repair(:)
 
 contains
 
@@ -47,7 +60,8 @@ contains
    subroutine init_output(path, with_budgets, title)
       character(len=*), intent(in) :: path, title
       logical,          intent(in) :: with_budgets
-      integer :: j, q, d3(3), d2(2)
+      integer :: j, q, d3(3), d2(2), it   ! jsasaki 2026-11-22: review r1 #11: it (budget term)
+      character(len=128) :: u            ! jsasaki 2026-11-22: review r1 #11: units of the budget variables
       integer :: v_area, v_kbot
 
       budgets = with_budgets
@@ -100,34 +114,28 @@ contains
          end associate
       end do
 
-      allocate(bud_total0(ncq), bud_river(ncq), bud_obc_in(ncq), bud_obc_out(ncq), bud_pe(ncq), bud_transport(ncq), &
-               bud_sinking(ncq), bud_bio(ncq), bud_surface(ncq), bud_bottom(ncq), bud_repair(ncq))
-      bud_total0 = 0.0_rk; bud_river = 0.0_rk; bud_obc_in = 0.0_rk; bud_obc_out = 0.0_rk; bud_pe = 0.0_rk
-      bud_transport = 0.0_rk; bud_sinking = 0.0_rk; bud_bio = 0.0_rk; bud_surface = 0.0_rk; bud_bottom = 0.0_rk
-      bud_repair = 0.0_rk
+      !---> jsasaki 2026-11-22: review r1 #11: per-box budget terms; the units are built in a variable (the
+      ! associate of an expression wrote empty units with ifx)
+      allocate(bud(nbox, ncq, nterm), bud_total0(ncq))
+      bud = 0.0_rk
+      bud_total0 = 0.0_rk
       if (budgets) then
-         allocate(v_cq_box(ncq), v_cq_tot(ncq), v_cq_river(ncq), v_cq_obc_in(ncq), v_cq_obc_out(ncq), v_cq_tr(ncq), &
-                  v_cq_sink(ncq), v_cq_bio(ncq), v_cq_sf(ncq), v_cq_bf(ncq), v_cq_rep(ncq), v_cq_pe(ncq))
+         allocate(v_cq_box(ncq), v_cq_tot(ncq), v_dom(ncq, nterm), v_box(ncq, nterm))
          do q = 1, ncq
-            associate (n => cq_names(q), u => trim(cq_units(q))//' m3')
-               call def_var(trim(n)//'_box_total', d2, u, trim(n)//' per box incl. interfaces (bed, surface)', v_cq_box(q))
-               call def_var(trim(n)//'_total', (/d_time/), u, trim(n)//' domain total', v_cq_tot(q))
-               call def_var(trim(n)//'_river', (/d_time/), u, 'cumulative river input', v_cq_river(q))
-               call def_var(trim(n)//'_obc_in', (/d_time/), u, 'cumulative open-boundary inflow', v_cq_obc_in(q))
-               call def_var(trim(n)//'_obc_out', (/d_time/), u, 'cumulative open-boundary outflow', v_cq_obc_out(q))
-               call def_var(trim(n)//'_pe', (/d_time/), u, 'cumulative P-E input (no_precipitation_dilution)', v_cq_pe(q))
-               call def_var(trim(n)//'_transport_change', (/d_time/), u, &
-                            'cumulative change of the total during transport (= boundary terms up to round-off)', v_cq_tr(q))
-               call def_var(trim(n)//'_sinking_change', (/d_time/), u, 'cumulative change during sinking (0)', v_cq_sink(q))
-               call def_var(trim(n)//'_bio_change', (/d_time/), u, 'cumulative change during the FABM step', v_cq_bio(q))
-               call def_var(trim(n)//'_surface_flux', (/d_time/), u, &
-                            'cumulative surface flux (first-stage rates; exact for Euler)', v_cq_sf(q))
-               call def_var(trim(n)//'_bottom_flux', (/d_time/), u, &
-                            'cumulative pelagic-bed exchange incl. bottom sources (first-stage rates)', v_cq_bf(q))
-               call def_var(trim(n)//'_repair', (/d_time/), u, 'cumulative signed amount created by repairs', v_cq_rep(q))
-            end associate
+            u = trim(cq_units(q))//' m3'
+            if (len_trim(cq_units(q)) == 0) call fatal('init_output', 'conserved quantity without units: '//trim(cq_names(q)))
+            call def_var(trim(cq_names(q))//'_box_total', d2, u, trim(cq_names(q))// &
+                         ' per box incl. interfaces (bed, surface)', v_cq_box(q))
+            call def_var(trim(cq_names(q))//'_total', (/d_time/), u, trim(cq_names(q))//' domain total', v_cq_tot(q))
+            do it = 1, nterm
+               call def_var(trim(cq_names(q))//'_'//trim(term_names(it)), (/d_time/), u, trim(term_long(it))// &
+                            ' (domain)', v_dom(q, it))
+               call def_var(trim(cq_names(q))//'_box_'//trim(term_names(it)), d2, u, trim(term_long(it))// &
+                            ' (per box)', v_box(q, it))
+            end do
          end do
       end if
+      !<--- jsasaki 2026-11-22
       call check(nf90_enddef(ncid), 'enddef')
       call check(nf90_put_var(ncid, v_area, area), 'area')
       call check(nf90_put_var(ncid, v_kbot, kbot), 'kbot')
@@ -171,7 +179,7 @@ contains
       real(rk), intent(in) :: totals(nbox, ncq)
       real(rk) :: c3(nlayer, nbox, numc), h(nbox)
       real(rk), pointer :: p2(:,:), p1(:)
-      integer :: j, b, q
+      integer :: j, b, q, it   ! jsasaki 2026-11-22: review r1 #11: it (budget term)
 
       irec = irec + 1
       call check(nf90_put_var(ncid, v_time, (/t/), start=(/irec/), count=(/1/)), 'time')
@@ -203,19 +211,14 @@ contains
          if (associated(p1)) call put2(v_diag_hz(j), p1)
       end do
       if (budgets) then
+         ! jsasaki 2026-11-22: review r1 #11: every term per box and for the domain
          do q = 1, ncq
             call put2(v_cq_box(q), totals(:, q))
             call put1(v_cq_tot(q), sum(totals(:, q)))
-            call put1(v_cq_river(q), bud_river(q))
-            call put1(v_cq_obc_in(q), bud_obc_in(q))
-            call put1(v_cq_obc_out(q), bud_obc_out(q))
-            call put1(v_cq_pe(q), bud_pe(q))
-            call put1(v_cq_tr(q), bud_transport(q))
-            call put1(v_cq_sink(q), bud_sinking(q))
-            call put1(v_cq_bio(q), bud_bio(q))
-            call put1(v_cq_sf(q), bud_surface(q))
-            call put1(v_cq_bf(q), bud_bottom(q))
-            call put1(v_cq_rep(q), bud_repair(q))
+            do it = 1, nterm
+               call put1(v_dom(q, it), sum(bud(:, q, it)))
+               call put2(v_box(q, it), bud(:, q, it))
+            end do
          end do
       end if
       call check(nf90_sync(ncid), 'sync')

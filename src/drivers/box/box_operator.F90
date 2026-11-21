@@ -15,9 +15,12 @@ module box_operator
    integer :: ncid = -1, ncid_x = -1
    integer :: id_vol, id_qab, id_qba, id_wup, id_wdn, id_kc, id_qriv, id_qpe, id_temp, id_salt, id_rho
    integer :: id_swrad, id_wind, id_taub, id_tair, id_pair, id_hx = -1
+   ! jsasaki 2026-11-22: review r1 #8: optional q_wctol, q_handover (boxtool 0.2); -1 when absent
+   integer :: id_wctol = -1, id_hand = -1
    logical :: hx_per_record = .false.
    real(rk) :: max_volume_drift = 0.0_rk
    integer  :: nvol_checks = 0
+   integer  :: last_checked = -1   ! jsasaki 2026-11-22: review r1 #1
 
 contains
 
@@ -158,10 +161,21 @@ contains
       id_taub = varid(ncid, 'taub')
       id_tair = varid(ncid, 'tair')
       id_pair = varid(ncid, 'pair')
+      ! jsasaki 2026-11-22: review r1 #8: optional volume corrections (volume budget closes only with them)
+      if (nf90_inq_varid(ncid, 'q_wctol', id_wctol) /= nf90_noerr) id_wctol = -1
+      if (nf90_inq_varid(ncid, 'q_handover', id_hand) /= nf90_noerr) id_hand = -1
+      if (id_wctol /= -1) call logmsg('operator: q_wctol read (bed WCTOL volume into the bottom layer)')
+      if (id_hand /= -1) call logmsg('operator: q_handover read (D-DTFA hand-over volume)')
+      ! jsasaki 2026-11-22: review r1 #1: tolerance from the floating-point spacing of the operator times
+      time_tol = 64.0_rk*spacing(max(abs(rec_time(1)), abs(rec_time(nrec+1)), 1.0_rk))
 
       allocate(rq_ab(nlink), rq_ba(nlink), rh_exch(nlink))
       allocate(rw_up(max(1,nlayer-1), nbox), rw_dn(max(1,nlayer-1), nbox), rkc(max(1,nlayer-1), nbox))
       allocate(rq_river(nlayer, max(1,nriver)), rq_pe(nbox))
+      ! jsasaki 2026-11-22: review r1 #8: volume corrections, zero when the operator has none
+      allocate(rq_wctol(nbox), rq_hand(nlayer, nbox))
+      rq_wctol = 0.0_rk
+      rq_hand = 0.0_rk
       allocate(temp(nlayer, nbox), salt(nlayer, nbox), rho(nlayer, nbox))
       allocate(swrad(nbox), wind(nbox), taub(nbox), tair(nbox), pair(nbox), sst(nbox))
       allocate(vol_file(nlayer, nbox))
@@ -199,7 +213,8 @@ contains
       integer :: r
       real(rk) :: v(nlayer, nbox)
       r = record_of_time(t)
-      if (abs(t - rec_time(r)) > 1.0e-6_rk) call fatal('read_initial_volume', 'start must be a record boundary')
+      ! jsasaki 2026-11-22: review r1 #1: tolerance from the spacing of the times
+      if (abs(t - rec_time(r)) > time_tol) call fatal('read_initial_volume', 'start must be a record boundary')
       call check(nf90_get_var(ncid, id_vol, v, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'volume')
       allocate(vol(nlayer, nbox))
       call layers_to_slots(v, vol)
@@ -209,12 +224,13 @@ contains
       ! record r with rec_time(r) <= t < rec_time(r+1); t equal to the last boundary belongs to the last record
       real(rk), intent(in) :: t
       integer :: lo, hi, mid
-      if (t < rec_time(1) - 1.0e-6_rk .or. t > rec_time(nrec+1) + 1.0e-6_rk) &
+      ! jsasaki 2026-11-22: review r1 #1: tolerance from the spacing of the times
+      if (t < rec_time(1) - time_tol .or. t > rec_time(nrec+1) + time_tol) &
          call fatal('record_of_time', 'time outside the operator period: '//model_time_string(t))
       lo = 1; hi = nrec
       do while (lo < hi)
          mid = (lo + hi + 1)/2
-         if (rec_time(mid) <= t + 1.0e-6_rk) then
+         if (rec_time(mid) <= t + time_tol) then   ! jsasaki 2026-11-22: review r1 #1
             lo = mid
          else
             hi = mid - 1
@@ -280,6 +296,16 @@ contains
       end if
       call check(nf90_get_var(ncid, id_qpe, rq_pe, start=(/1, r/), count=(/nbox, 1/)), 'q_pe')
       rq_pe = rq_pe/dt
+      !---> jsasaki 2026-11-22: review r1 #8: optional volume corrections (rates; bottom slot / slot order)
+      if (id_wctol /= -1) then
+         call check(nf90_get_var(ncid, id_wctol, rq_wctol, start=(/1, r/), count=(/nbox, 1/)), 'q_wctol')
+         rq_wctol = rq_wctol/dt
+      end if
+      if (id_hand /= -1) then
+         call check(nf90_get_var(ncid, id_hand, a2, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'q_handover')
+         call layers_to_slots(a2/dt, rq_hand)
+      end if
+      !<--- jsasaki 2026-11-22
       call check(nf90_get_var(ncid, id_temp, a2, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'temp')
       call layers_to_slots(a2, temp)
       call check(nf90_get_var(ncid, id_salt, a2, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'salt')
@@ -304,14 +330,20 @@ contains
       current_rec = r
    end subroutine load_record
 
-   subroutine check_volume_drift()
-      ! drift of the integrated volume against the file volume; call only at the start boundary of current_rec
-      real(rk) :: drift
+   subroutine check_volume_drift(ib)
+      ! drift of the integrated volume against the file volume at record boundary ib
+      ! jsasaki 2026-11-22: review r1 #1: any boundary incl. the last one, each counted once
+      integer, intent(in) :: ib
+      real(rk) :: drift, a2(nlayer, nbox), vf(nlayer, nbox)
       integer :: b, k
+      if (ib == last_checked) return
+      last_checked = ib
+      call check(nf90_get_var(ncid, id_vol, a2, start=(/1, 1, ib/), count=(/nlayer, nbox, 1/)), 'volume')
+      call layers_to_slots(a2, vf)
       drift = 0.0_rk
       do b = 1, nbox
          do k = kb(b), nlayer
-            drift = max(drift, abs(vol(k, b) - vol_file(k, b))/vol_file(k, b))
+            drift = max(drift, abs(vol(k, b) - vf(k, b))/vf(k, b))
          end do
       end do
       max_volume_drift = max(max_volume_drift, drift)

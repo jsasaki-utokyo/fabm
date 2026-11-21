@@ -17,7 +17,7 @@ module box_config
    real(rk) :: dt_bio = 600.0_rk                 ! s
    real(rk) :: max_courant = 0.5_rk              ! largest fraction of a cell volume leaving per explicit sub-step (<= 1)
    integer  :: max_substeps = 1048576
-   integer  :: ode_method = 1                    ! 1 Euler, 2 RK2, 3 RK4, 4-11 Patankar family (GOTM template)
+   integer  :: ode_method = 1                    ! 1 Euler, 2 RK2, 3 RK4 (jsasaki 2026-11-22: review r1 #2: Patankar refused)
    logical  :: adaptive_dt = .true.              ! halve the biological step on an invalid state (no clipping)
    real(rk) :: min_dt_fraction = 1.0e-6_rk
    logical  :: repair_state = .false.            ! clip only after halving is exhausted; repaired mass is counted
@@ -86,7 +86,10 @@ contains
       if (closure /= 'net' .and. closure /= 'twoway') call fatal('read_config', 'closure must be net or twoway')
       if (vertical_closure /= 'net' .and. vertical_closure /= 'twoway') &
          call fatal('read_config', 'vertical_closure must be net or twoway')
-      if (ode_method < 1 .or. ode_method > 11) call fatal('read_config', 'ode_method must be 1..11')
+      ! jsasaki 2026-11-22: review r1 #2: Patankar schemes (4-11) are refused: ERSEM supplies no production/destruction
+      ! matrices, and FABM's default matrices omit interior and bed reactions (silently wrong results)
+      if (ode_method < 1 .or. ode_method > 3) call fatal('read_config', 'ode_method must be 1 (Euler), 2 (RK2) or '// &
+         '3 (RK4); the Patankar schemes 4-11 are refused because the FABM models used provide no P/D matrices')
       if (benthic_model /= 'none') call fatal('read_config', 'benthic_model: only "none" is implemented (MUSE hook)')
       if (benthic_interval < 1) call fatal('read_config', 'benthic_interval must be >= 1')
       if (output_interval < dt_bio) call fatal('read_config', 'output_interval must be >= dt_bio')

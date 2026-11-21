@@ -32,6 +32,43 @@ def mass(d, name):
     return np.nansum(v * c, axis=(1, 2))
 
 
+def wet_cell_defects(path):
+    """number of wet cells that are not finite plus dry cells that are not the fill value (3-D variables)"""
+    n = 0
+    with Dataset(path) as nc:
+        kbot = nc["kbot"][:]
+        nl = nc.dimensions["layer"].size
+        wet = np.arange(nl)[None, :] < kbot[:, None]          # (box, layer)
+        for v in nc.variables.values():
+            if v.dimensions != ("time", "box", "layer"):
+                continue
+            v.set_auto_mask(False)
+            a = v[:].astype(float)
+            n += int(np.sum(~np.isfinite(a[:, wet])))
+            n += int(np.sum(a[:, ~wet] != -1.0e30))
+    return float(n)
+
+
+def log_volume(path):
+    """(max relative drift, number of boundaries) from the driver log"""
+    for line in Path(path).read_text().splitlines():
+        if line.startswith("volume: max"):
+            w = line.split()
+            return float(w[w.index("=") + 1]), int(w[w.index("over") + 1])
+    return float("inf"), -1
+
+
+def decay_factor(t, lam, dt, ode, rec=3600.0):
+    """amplification of dc/dt = -lam c over [0, t] by the scheme, steps of dt split at record boundaries"""
+    f, s = 1.0, 0.0
+    while s < t - 1e-9:
+        e = min(t, (np.floor(s / dt + 1e-9) + 1) * dt, (np.floor(s / rec + 1e-9) + 1) * rec)
+        x = lam * (e - s)
+        f *= (1 - x) if ode == 1 else (1 - x + x**2 / 2 - x**3 / 6 + x**4 / 24)
+        s = e
+    return f
+
+
 def file_volume(op, times):
     with Dataset(op) as nc:
         t = nc["time"][:]
@@ -55,8 +92,8 @@ def main(out):
         report(f"{case}: uniform tracer, max |c - 1|", np.nanmax(abs(d["tr2_c"] - 1)), 1e-13)
         report(f"{case}: min concentration (must be >= 0)", -min(np.nanmin(d["tr1_c"]), 0.0), 0.0)
         vf, same = file_volume(out / op, d["time"])
-        if same:
-            report(f"{case}: volume vs file volume, max relative diff", np.nanmax(abs(d["volume"] / vf - 1)), 1e-12)
+        report(f"{case}: output times are record boundaries", 0.0, 0.0, ok=same)
+        report(f"{case}: volume vs file volume, max relative diff", np.nanmax(abs(d["volume"] / vf - 1)), 1e-12)
     # ---------------------------------------------------------------- open uniform + budget
     for clo in ("twoway", "net"):
         case = f"open_uniform_{clo}"
@@ -74,8 +111,8 @@ def main(out):
             print(f"      {q}: river {d[q + '_river'][-1]:.6e}  obc_in {d[q + '_obc_in'][-1]:.6e}  "
                   f"obc_out {d[q + '_obc_out'][-1]:.6e}  total0 {d[q + '_total'][0]:.6e}")
         vf, same = file_volume(out / "open_uniform.nc", d["time"])
-        if same:
-            report(f"{case}: volume vs file volume, max relative diff", np.nanmax(abs(d["volume"] / vf - 1)), 1e-12)
+        report(f"{case}: output times are record boundaries", 0.0, 0.0, ok=same)
+        report(f"{case}: volume vs file volume, max relative diff", np.nanmax(abs(d["volume"] / vf - 1)), 1e-12)
     # ---------------------------------------------------------------- two-box direction
     dn = load(out / "twobox_net_out.nc")
     dt2 = load(out / "twobox_twoway_out.nc")
@@ -136,6 +173,87 @@ def main(out):
         res.append(np.max(abs(d["tr1_c"][it, 0, ::-1] - c)))
     report("sinking: driver vs replica of implicit upwind, max |diff|", max(res), 1e-13)
     print(f"      sinking: bottom/surface concentration at the end {d['tr1_c'][-1, 0, -1]:.6f} / {d['tr1_c'][-1, 0, 0]:.6f}")
+
+    # ================================================================ review r1 #13 (2026-11-22): coupling cases
+    for case in ("closed3x4_twoway", "positivity", "open_uniform_net", "epoch73", "fixture_ode1", "fixture_ode3",
+                 "repair", "bc_ramp"):
+        report(f"{case}: wet cells finite, dry cells fill (all 3-D variables)", wet_cell_defects(out / f"{case}_out.nc"),
+               0.0)
+    # epoch 1858 with 73 s steps and operator volume corrections
+    d = load(out / "epoch73_out.nc")
+    report("epoch73: uniform tracer, max |c - 1| (volume corrections at the cell concentration)",
+           np.nanmax(abs(d["tr2_c"] - 1)), 1e-13)
+    m = mass(d, "tr1_c")
+    vc = d["tr1_total_vcorr"]
+    report("epoch73: tracer mass change - volume-correction term, relative", abs((m[-1] - m[0]) - vc[-1]) / m[0], 1e-13)
+    report("epoch73: volume-correction term is exercised (|vcorr| / mass)", abs(vc[-1]) / m[0], 0.0,
+           ok=abs(vc[-1]) / m[0] > 1e-8)
+    drift, nchk = log_volume(out / "epoch73.log")
+    report("epoch73: driver vs file volume at every record boundary (log)", drift, 1e-12)
+    report("epoch73: number of record boundaries checked (48 expected)", abs(nchk - 48), 0)
+    report("epoch73: output times (start, end) exact", abs(d["time"][-1] - d["time"][0] - 2367 * 73.0), 0.0)
+    # two-column fixture with analytic sources (Euler and RK4)
+    t0 = 5084521200.0
+    for ode in (1, 3):
+        case = f"fixture_ode{ode}"
+        d = load(out / f"{case}_out.nc")
+        tt = d["time"] - t0
+        a = d["a_c"]
+        report(f"{case}: relaxed tracer stays uniform through transport", np.nanmax(np.nanmax(a, axis=(1, 2)) -
+               np.nanmin(a, axis=(1, 2))), 1e-13)
+        ref = np.array([2.0 * decay_factor(x, 1.0e-4, 73.0, ode) for x in tt])
+        report(f"{case}: relaxed tracer vs exact scheme amplification over the record pieces",
+               np.max(abs(np.nanmax(a, axis=(1, 2)) / ref - 1)), 1e-12)
+        A = 4.0e6
+        ms = mass(d, "s_c")
+        report(f"{case}: surface flux: mass - (M0 + F A t), relative", np.max(abs(ms - (ms[0] + 1e-3 * A * tt)) / ms), 1e-12)
+        report(f"{case}: surface-flux budget term vs F A t", np.max(abs(d["s_total_surface_flux"] - 1e-3 * A * tt)) /
+               (1e-3 * A * tt[-1]), 1e-12)
+        mb = mass(d, "bf_c")
+        report(f"{case}: bottom flux: mass - (M0 + Fb A t), relative", np.max(abs(mb - (mb[0] + 2e-3 * A * tt)) / mb), 1e-12)
+        report(f"{case}: bottom-flux budget term vs Fb A t", np.max(abs(d["bf_total_bottom_flux"] - 2e-3 * A * tt)) /
+               (2e-3 * A * tt[-1]), 1e-12)
+        tot = mass(d, "prey_c") + mass(d, "waste_c") + (d["pred_bm"] * d["area"][None, :]).sum(axis=1)
+        report(f"{case}: predator: pelagic prey + waste + bed biomass conserved", np.max(abs(tot / tot[0] - 1)), 1e-12)
+        report(f"{case}: predator moved prey into the bed (bed biomass grew)", 0.0, 0.0,
+               ok=d["pred_bm"][-1].sum() > 1.1 * d["pred_bm"][0].sum() and mass(d, "prey_c")[-1] < mass(d, "prey_c")[0])
+        # per-box telescoping of the budget terms
+        for q in ("a_total", "s_total", "bf_total"):
+            lhs = d[q + "_box_total"] - d[q + "_box_total"][0]
+            rhs = d[q + "_box_transport_change"] + d[q + "_box_sinking_change"] + d[q + "_box_bio_change"]
+            report(f"{case}: per-box {q}: inventory change = transport + sinking + bio",
+                   np.max(abs(lhs - rhs)) / np.max(abs(d[q + "_box_total"])), 1e-13)
+    d = load(out / "repair_out.nc")
+    rr = d["r_total_total"] - d["r_total_total"][0] - d["r_total_surface_flux"] - d["r_total_repair"]
+    report("repair: clipped tracer: dTotal - surface - repair, relative to |surface|",
+           np.max(abs(rr)) / abs(d["r_total_surface_flux"][-1]), 1e-10)
+    report("repair: repairs happened and are counted positive", 0.0, 0.0, ok=d["r_total_repair"][-1] > 0)
+    report("repair: concentrations stay >= 0", -min(np.nanmin(d["r_c"]), 0.0), 0.0)
+    # time-averaged boundary concentration
+    d = load(out / "bc_ramp_out.nc")
+    Q = 100.0
+    i1 = int(np.argmin(abs(d["time"] - 3600.0)))
+    i2 = int(np.argmin(abs(d["time"] - 7200.0)))
+    report("bc_ramp: OBC inflow mass over a 0->1 ramp = 0.5 Q T", abs(d["tr1_total_obc_in"][i1] / (0.5 * Q * 3600) - 1),
+           1e-12)
+    report("bc_ramp: then 1 Q T in the second record", abs(d["tr1_total_obc_in"][i2] / (1.5 * Q * 3600) - 1), 1e-12)
+
+    # ERSEM (optional): closed 10-box operator, 1 day, Euler
+    pe = out / "ersem" / "ersem10_ode1_out.nc"
+    if pe.exists():
+        report("ersem: wet cells finite, dry cells fill", wet_cell_defects(pe), 0.0)
+        d = load(pe)
+        for q in ("total_phosphorus", "total_silicate"):
+            t = d[q + "_total"]
+            report(f"ersem: {q} (incl. bed) conserved, relative", np.max(abs(t / t[0] - 1)), 1e-12)
+        t = d["total_carbon_total"]
+        r = (t - t[0]) - d["total_carbon_surface_flux"] - d["total_carbon_repair"]
+        report("ersem: carbon change - air-sea flux - repair, relative to the total", np.max(abs(r)) / t[0], 1e-12)
+        for q in ("total_nitrogen", "total_phosphorus", "total_carbon", "total_silicate"):
+            fin = all(np.all(np.isfinite(d[q + "_" + k])) for k in ("bio_change", "surface_flux", "bottom_flux", "repair"))
+            report(f"ersem: {q} budget terms finite", 0.0, 0.0, ok=fin)
+        print(f"      ersem: N change {d['total_nitrogen_total'][-1] - d['total_nitrogen_total'][0]:.6e}, "
+              f"of which repair {d['total_nitrogen_repair'][-1]:.6e}")
 
     print("ALL PASS" if not FAILS else f"FAILED: {len(FAILS)} check(s): " + "; ".join(FAILS))
     return 0 if not FAILS else 1

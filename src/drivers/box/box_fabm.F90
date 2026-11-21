@@ -23,6 +23,8 @@ module box_fabm
    implicit none
 
    private
+   ! jsasaki 2026-11-22: review r1 #6 #12: validate_initial, refresh_outputs
+   public validate_initial, refresh_outputs
    public init_fabm, initialize_state, bio_step, link_state_global, prepare, vertical_movement, compute_totals, state_mass, &
           check_finite_used, benthic_step, report_bio_statistics
    public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
@@ -58,12 +60,18 @@ module box_fabm
    integer :: max_depth = 0
    real(rk) :: smallest_dt = huge(1.0_rk)
    real(rk), allocatable :: rep_mass(:)     ! (numc) signed mass added by repairs (interior: units*m3; bed: units*m2*m2)
-   real(rk), allocatable :: rep_cq(:)       ! (ncq) signed conserved quantity added by repairs
-   ! surface and bottom (pelagic interface) fluxes of conserved quantities, integrated with the first-stage rates
-   ! (exact for Euler, an estimate for multi-stage schemes)
-   real(rk), allocatable :: sflux_cq(:), bflux_cq(:)
-   logical :: record_fluxes = .false., capture = .false., captured = .false.
-   real(rk), allocatable :: sflux_now(:), bflux_now(:)
+   !---> jsasaki 2026-11-22: review r1 #10 #11: per-box repair and interface budgets, stage-weighted fluxes
+   real(rk), allocatable :: rep_cq(:,:)     ! (nbox, ncq) signed conserved quantity added by repairs
+   ! net surface and bottom sources of the conserved quantities, integrated with the stage weights of the scheme
+   real(rk), allocatable :: sflux_cq(:,:), bflux_cq(:,:)       ! (nbox, ncq), accepted trials only
+   real(rk), allocatable :: sflux_acc(:,:), bflux_acc(:,:)     ! (nbox, ncq), the current trial
+   logical :: record_fluxes = .false.
+   ! stage bookkeeping of the explicit schemes (Euler, midpoint RK2, classical RK4 of the GOTM template)
+   logical  :: in_step = .false., stage_bad = .false.
+   integer  :: stage = 0
+   real(rk) :: stage_t0 = 0.0_rk, stage_h = 0.0_rk
+   real(rk), allocatable :: stage_offset(:), stage_weight(:)
+   !<--- jsasaki 2026-11-22
 
 contains
 
@@ -139,7 +147,7 @@ contains
          if (associated(iid%variable)) then
             allocate(consts(j)%a3(nlayer, nbox))
             consts(j)%a3 = env_values(i)
-            call model%link_interior_data(iid, consts(j)%a3)
+            call model%link_interior_data(iid, consts(j)%a3, source=data_source_user)   ! jsasaki 2026-11-22: review r1 #9
             call logmsg('  constant (interior) '//trim(env_names(i)))
             cycle
          end if
@@ -147,7 +155,7 @@ contains
          if (associated(hid%variable)) then
             allocate(consts(j)%a2(nbox))
             consts(j)%a2 = env_values(i)
-            call model%link_horizontal_data(hid, consts(j)%a2)
+            call model%link_horizontal_data(hid, consts(j)%a2, source=data_source_user)   ! jsasaki 2026-11-22: review r1 #9
             call logmsg('  constant (horizontal) '//trim(env_names(i)))
             cycle
          end if
@@ -155,7 +163,7 @@ contains
          if (associated(sid%variable)) then
             allocate(consts(j)%s)
             consts(j)%s = env_values(i)
-            call model%link_scalar(sid, consts(j)%s)
+            call model%link_scalar(sid, consts(j)%s, source=data_source_user)   ! jsasaki 2026-11-22: review r1 #9
             call logmsg('  constant (scalar) '//trim(env_names(i)))
             cycle
          end if
@@ -179,8 +187,24 @@ contains
 
       call model%start()
 
-      allocate(rep_mass(numc), rep_cq(ncq), sflux_cq(ncq), bflux_cq(ncq), sflux_now(ncq), bflux_now(ncq))
-      rep_mass = 0.0_rk; rep_cq = 0.0_rk; sflux_cq = 0.0_rk; bflux_cq = 0.0_rk
+      !---> jsasaki 2026-11-22: review r1 #10 #11: per-box budgets; stage times and weights of the scheme
+      allocate(rep_mass(numc), rep_cq(nbox, ncq), sflux_cq(nbox, ncq), bflux_cq(nbox, ncq), sflux_acc(nbox, ncq), &
+               bflux_acc(nbox, ncq))
+      rep_mass = 0.0_rk; rep_cq = 0.0_rk; sflux_cq = 0.0_rk; bflux_cq = 0.0_rk; sflux_acc = 0.0_rk; bflux_acc = 0.0_rk
+      select case (ode)
+      case (1)
+         stage_offset = (/0.0_rk/)
+         stage_weight = (/1.0_rk/)
+      case (2)
+         stage_offset = (/0.0_rk, 0.5_rk/)
+         stage_weight = (/0.0_rk, 1.0_rk/)
+      case (3)
+         stage_offset = (/0.0_rk, 0.5_rk, 0.5_rk, 1.0_rk/)
+         stage_weight = (/1.0_rk/6, 1.0_rk/3, 1.0_rk/3, 1.0_rk/6/)
+      case default
+         call fatal('init_fabm', 'ode_method must be 1 (Euler), 2 (RK2) or 3 (RK4)')
+      end select
+      !<--- jsasaki 2026-11-22
       allocate(cq_names(ncq), cq_units(ncq))
       do i = 1, ncq
          cq_names(i) = model%conserved_quantities(i)%name
@@ -294,19 +318,35 @@ contains
       call rhs_impl(c, rhs)
    end subroutine
 
+   !---> jsasaki 2026-11-22: review r1 #5 #6 #10: stage-aware right-hand side. Inside an ODE step the k-th
+   ! evaluation is the k-th stage of the scheme: FABM gets the stage's true time (zenith angle, schedules), a stage
+   ! state other than the first must itself be admissible (else the trial is rejected before FABM is called),
+   ! and the interface fluxes of the conserved quantities are integrated with the scheme's own stage weights.
    subroutine rhs_impl(c, rhs)
       real(rk), target, intent(in) :: c(nlayer, nbox, numc)
       real(rk), intent(out) :: rhs(nlayer, nbox, numc)
-      real(rk) :: fpel(n_int), fsf(n_sf), fben(n_bt), dy(nlayer, n_int)
+      real(rk) :: fpel(n_int), fsf(n_sf), fben(n_bt), dy(nlayer, n_int), wst
       integer :: b, n, k0, q
+      logical :: ok
       rhs = 0.0_rk
       n_rhs_evals = n_rhs_evals + 1
-      call link_state(c)
-      call prepare()
-      if (capture) then
-         sflux_now = 0.0_rk
-         bflux_now = 0.0_rk
+      wst = 0.0_rk
+      if (in_step) then
+         stage = stage + 1
+         if (stage > size(stage_offset)) call fatal('rhs_impl', 'more stages than the scheme declares')
+         t_model = stage_t0 + stage_offset(stage)*stage_h
+         wst = stage_weight(stage)
       end if
+      call link_state(c)
+      if (in_step .and. stage > 1) then
+         ok = linked_state_valid(c)
+         if (.not. ok) then
+            ! inadmissible stage: do not evaluate FABM on it; the trial is rejected after the solver returns
+            stage_bad = .true.
+            return
+         end if
+      end if
+      call prepare()
       do b = 1, nbox
          k0 = kb(b)
          n = nlayer - k0 + 1
@@ -315,9 +355,9 @@ contains
          call model%get_surface_sources(b, fpel, fsf)
          rhs(nlayer, b, 1:n_int) = rhs(nlayer, b, 1:n_int) + fpel/thick(nlayer, b)
          if (n_sf > 0) rhs(nlayer, b, n_int+n_bt+1:numc) = fsf
-         if (capture) then
+         if (record_fluxes .and. in_step) then
             do q = 1, ncq
-               sflux_now(q) = sflux_now(q) + area(b)*(sum(w_int(q, :)*fpel) + sum(w_sf(q, :)*fsf))
+               sflux_acc(b, q) = sflux_acc(b, q) + wst*area(b)*(sum(w_int(q, :)*fpel) + sum(w_sf(q, :)*fsf))
             end do
          end if
          fpel = 0.0_rk
@@ -325,21 +365,18 @@ contains
          call model%get_bottom_sources(b, fpel, fben)
          rhs(k0, b, 1:n_int) = rhs(k0, b, 1:n_int) + fpel/thick(k0, b)
          if (n_bt > 0) rhs(k0, b, n_int+1:n_int+n_bt) = fben
-         if (capture) then
+         if (record_fluxes .and. in_step) then
             do q = 1, ncq
-               bflux_now(q) = bflux_now(q) + area(b)*(sum(w_int(q, :)*fpel) + sum(w_bt(q, :)*fben))
+               bflux_acc(b, q) = bflux_acc(b, q) + wst*area(b)*(sum(w_int(q, :)*fpel) + sum(w_bt(q, :)*fben))
             end do
          end if
          dy(1:n, :) = 0.0_rk
          call model%get_interior_sources(k0, nlayer, b, dy(1:n, :))
          rhs(k0:nlayer, b, 1:n_int) = rhs(k0:nlayer, b, 1:n_int) + dy(1:n, :)
       end do
-      if (capture) then
-         capture = .false.
-         captured = .true.
-      end if
       call model%finalize_outputs()
    end subroutine rhs_impl
+   !<--- jsasaki 2026-11-22
 
    subroutine get_ppdd(first, numc_, ni, c, pp, dd)
       logical,  intent(in)  :: first
@@ -421,14 +458,22 @@ contains
 
    logical function state_is_valid()
       ! validity WITHOUT repair; never modifies the state
+      ! jsasaki 2026-11-22: review r1 #6: the checks are shared with the stage test (linked_state_valid)
+      call link_state_global()
+      state_is_valid = linked_state_valid(cc)
+      if (.not. state_is_valid) n_invalid = n_invalid + 1
+   end function
+
+   logical function linked_state_valid(c)
+      ! finiteness of c and FABM's range checks of the state currently linked to FABM (which must be c)
+      real(rk), intent(in) :: c(nlayer, nbox, numc)
       logical :: ok
       integer :: b
-      state_is_valid = .false.
-      if (check_finite_used(cc) /= 0) then
+      linked_state_valid = .false.
+      if (check_finite_used(c) /= 0) then
          n_nonfinite = n_nonfinite + 1
          return
       end if
-      call link_state_global()
       first_muted_message = ''
       mute_log = .true.
       ok = .true.
@@ -445,15 +490,20 @@ contains
          end do
       end if
       mute_log = .false.
-      state_is_valid = ok
-      if (.not. ok) n_invalid = n_invalid + 1
+      linked_state_valid = ok
    end function
 
    subroutine repair_now()
       ! clip with FABM's repair, counting the signed mass that the repair created (never silent)
+      ! jsasaki 2026-11-22: review r1 #3 #11: only a finite state is repaired; signed amounts kept per box
       real(rk) :: m0(numc), m1(numc), t0(nbox, ncq), t1(nbox, ncq)
       logical :: ok
       integer :: b
+      if (check_finite_used(cc) /= 0) then
+         call report_invalid(cc, 1.0_rk)
+         call fatal('repair_now', 'a non-finite state cannot be repaired (it would put Inf/NaN into the budgets): '// &
+            trim(state_name(check_finite_used(cc))))
+      end if
       call state_mass(cc, m0)
       call compute_totals(cc, t0)
       call link_state_global()
@@ -466,7 +516,7 @@ contains
       call state_mass(cc, m1)
       call compute_totals(cc, t1)
       rep_mass = rep_mass + (m1 - m0)
-      rep_cq = rep_cq + sum(t1 - t0, dim=1)
+      rep_cq = rep_cq + (t1 - t0)
       n_clip_events = n_clip_events + 1
    end subroutine
 
@@ -474,14 +524,17 @@ contains
    subroutine bio_step(t, dt)
       ! advance the FABM state by dt (s) at model time t; adaptive halving instead of clipping (0-D driver policy)
       real(rk), intent(in) :: t, dt
-      logical :: ok
       integer :: j
       t_model = t
       t_step = t
       if (adaptive) then
          call integrate_step(dt, 0)
       else
-         call one_step(dt)
+         call one_step(t, dt)
+         call commit_fluxes(dt)   ! jsasaki 2026-11-22: review r1 #10: accepted trial
+         ! jsasaki 2026-11-22: review r1 #3 #6: a non-finite trial or an inadmissible stage is never repaired
+         if (stage_bad .or. check_finite_used(cc) /= 0) call fatal('bio_step', 'the step produced a non-finite '// &
+            'state or evaluated FABM at an inadmissible stage; set adaptive_dt = .true.')
          if (.not. state_is_valid()) then
             if (.not. repair) call fatal('bio_step', 'state variable values are invalid and repair is not allowed. '// &
                'Set adaptive_dt = .true. to retry the step at dt/2 (keeps the scheme and creates no mass), or '// &
@@ -492,23 +545,37 @@ contains
       end if
       j = check_finite_used(cc)
       if (j /= 0) call fatal('bio_step', 'a state variable became NaN or Inf: '//trim(state_name(j)))
+      t_model = t + dt
       call link_state_global()
    end subroutine bio_step
 
-   subroutine one_step(h)
-      real(rk), intent(in) :: h
-      ! the first right-hand side the scheme evaluates (the rates of the current state) records the interface
-      ! fluxes of the conserved quantities; Patankar schemes (get_ppdd) do not record them
-      capture = record_fluxes
-      captured = .false.
-      call ode_solver(ode, numc, ncell-1, h, cc, get_rhs, get_ppdd)
-      capture = .false.
-      if (captured) then
-         sflux_cq = sflux_cq + h*sflux_now
-         bflux_cq = bflux_cq + h*bflux_now
+   subroutine one_step(t0, h)
+      ! one trial of the ODE scheme from model time t0 over h (stage bookkeeping for rhs_impl)
+      ! jsasaki 2026-11-22: review r1 #5 #10: stage times and stage-weighted interface fluxes
+      real(rk), intent(in) :: t0, h
+      in_step = .true.
+      stage = 0
+      stage_t0 = t0
+      stage_h = h
+      stage_bad = .false.
+      if (record_fluxes) then
+         sflux_acc = 0.0_rk
+         bflux_acc = 0.0_rk
       end if
+      call ode_solver(ode, numc, ncell-1, h, cc, get_rhs, get_ppdd)
+      in_step = .false.
+      if (stage /= size(stage_offset) .and. .not. stage_bad) call fatal('one_step', 'unexpected number of stages')
       call fill_unused(cc)
       call link_state_global()
+   end subroutine
+
+   subroutine commit_fluxes(h)
+      ! an accepted trial: add its interface fluxes (stage-weighted rates times h)
+      real(rk), intent(in) :: h
+      if (record_fluxes) then
+         sflux_cq = sflux_cq + h*sflux_acc
+         bflux_cq = bflux_cq + h*bflux_acc
+      end if
    end subroutine
 
    subroutine integrate_step(h, depth0)
@@ -518,15 +585,17 @@ contains
       ! state repaired (repair_state), counted with its signed mass, or the run stopped. The recursion of the 0-D
       ! driver re-descended to the minimum size for every sibling half when a sink does not vanish with its own
       ! substrate (2**depth sub-steps per biological step); the walk descends once per occurrence.
+      ! jsasaki 2026-11-22: review r1 #3 #6 #10: a trial is rejected when a stage was inadmissible; fluxes are
+      ! committed only for accepted trials; a non-finite trial at the floor stops the run instead of being repaired
       real(rk), intent(in) :: h
       integer,  intent(in) :: depth0
-      real(rk), allocatable :: c_saved(:,:), sf_saved(:), bf_saved(:)
+      real(rk), allocatable :: c_saved(:,:)
       real(rk) :: done, s
       integer :: depth
-      logical :: halved
+      logical :: halved, accepted
       character(len=32) :: hstr
 
-      allocate(c_saved(0:ncell-1, numc), sf_saved(ncq), bf_saved(ncq))
+      allocate(c_saved(0:ncell-1, numc))
       done = 0.0_rk
       s = h
       depth = depth0
@@ -534,11 +603,11 @@ contains
       do while (done < h*(1.0_rk - 1.0e-12_rk))
          s = min(s, h - done)
          c_saved = cc
-         sf_saved = sflux_cq
-         bf_saved = bflux_cq
-         t_model = t_step + done
-         call one_step(s)
-         if (state_is_valid()) then
+         call one_step(t_step + done, s)
+         accepted = .not. stage_bad
+         if (accepted) accepted = state_is_valid()
+         if (accepted) then
+            call commit_fluxes(s)
             smallest_dt = min(smallest_dt, s)
             max_depth = max(max_depth, depth)
             done = done + s
@@ -550,34 +619,52 @@ contains
          end if
          if (.not. halved) n_substep_events = n_substep_events + 1
          halved = .true.
-         if (s*0.5_rk < dt_nominal*min_fraction .and. .not. repair) call report_invalid(c_saved, s)
-         cc = c_saved
-         sflux_cq = sf_saved
-         bflux_cq = bf_saved
-         call link_state_global()
          if (s*0.5_rk < dt_nominal*min_fraction .or. .not. (s*0.5_rk > 0.0_rk .and. s*0.5_rk < s)) then
-            if (repair) then
-               call one_step(s)
+            ! the floor: repair a finite trial without inadmissible stages, or stop
+            if (repair .and. .not. stage_bad .and. check_finite_used(cc) == 0) then
+               call commit_fluxes(s)
                call repair_now()
                smallest_dt = min(smallest_dt, s)
                if (.not. state_is_valid()) then
                   call report_invalid(cc, 1.0_rk)
-                  call report_nonfinite_rhs(c_saved)
                   call fatal('integrate_step', 'the repaired state is still invalid: '//trim(first_muted_message))
                end if
                done = done + s
                cycle
             end if
+            call report_invalid(c_saved, s)
+            if (check_finite_used(cc) /= 0) call report_nonfinite_rhs(c_saved)
             write (hstr, '(g0)') s
             call fatal('integrate_step', 'no admissible step exists at dt='//trim(hstr)//' s: halving reached '// &
-               'min_dt_fraction and the state is STILL invalid (a sink that does not vanish with its own substrate?). '// &
-               'First invalid state: '//trim(first_muted_message))
+               'min_dt_fraction and the trial is still invalid, non-finite or passes an inadmissible stage. '// &
+               'Latest invalid state: '//trim(first_muted_message))
          end if
+         cc = c_saved
+         call link_state_global()
          s = 0.5_rk*s
          depth = depth + 1
       end do
-      t_model = t_step
+      t_model = t_step + h
    end subroutine integrate_step
+
+   subroutine validate_initial()
+      ! the initial state (FABM initialisation, yaml values, init_file) must be admissible before anything uses it
+      if (.not. state_is_valid()) then
+         call report_invalid(cc, 1.0_rk)
+         call fatal('validate_initial', 'the initial state is invalid: '//trim(first_muted_message))
+      end if
+   end subroutine
+
+   subroutine refresh_outputs(t)
+      ! diagnostics of the accepted state at time t (the last RHS was evaluated on a trial stage)
+      real(rk), intent(in) :: t
+      real(rk) :: r(0:ncell-1, numc)
+      in_step = .false.
+      t_model = t
+      call rhs_impl(cc, r)
+      n_rhs_evals = n_rhs_evals - 1
+      call link_state_global()
+   end subroutine
 
    subroutine report_nonfinite_rhs(c0)
       ! non-finite rates at a finite state: the entries and the environment of their cells

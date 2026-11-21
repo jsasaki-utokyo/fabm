@@ -28,8 +28,11 @@ program fabm_box
    integer(kind=8) :: c0, c1, crate, cstart
    integer :: nsteps, istep, nout, j, b, q, ncell_used
    real(rk), allocatable :: tot0(:,:), tot1(:,:), m0(:), m1(:), wv(:,:,:)
-   real(rk), allocatable :: tr_change(:), sk_change(:), bio_change(:), mass_start(:), bnd_prev(:)
-   real(rk), allocatable :: br0(:), bi0(:), bo0(:), bp0(:)
+   ! jsasaki 2026-11-22: review r1 #5 #11: record pieces of a step; per-box boundary budgets
+   real(rk), allocatable :: tr_change(:), sk_change(:), bio_change(:), mass_start(:)
+   real(rk), allocatable :: br0(:,:), bi0(:,:), bo0(:,:), bp0(:,:), bv0(:,:)
+   real(rk) :: tend, tp1, dtp, bnd
+   integer :: ir
    character(len=64), allocatable :: names(:)
    logical, allocatable :: nrd(:), npd(:)
    logical :: ok
@@ -90,11 +93,15 @@ program fabm_box
    call initialize_state()
    if (len_trim(init_file) > 0) call read_init_file(init_file)
    call link_state_global()
+   !---> jsasaki 2026-11-22: review r1 #5 #6 #8 #11 #12: the initial state is validated; every biological step is
+   ! split at record boundaries so that transport, sinking and FABM each use the forcing of the record they lie in;
+   ! budgets per box (incl. the operator's volume corrections); diagnostics refreshed at the output state
+   call validate_initial()
    call prepare()
 
    allocate(tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), wv(nlayer, nbox, n_int))
-   allocate(tr_change(numc), sk_change(numc), bio_change(numc), mass_start(numc), bnd_prev(n_int))
-   allocate(br0(n_int), bi0(n_int), bo0(n_int), bp0(n_int))
+   allocate(tr_change(numc), sk_change(numc), bio_change(numc), mass_start(numc))
+   allocate(br0(nbox, n_int), bi0(nbox, n_int), bo0(nbox, n_int), bp0(nbox, n_int), bv0(nbox, n_int))
    tr_change = 0.0_rk; sk_change = 0.0_rk; bio_change = 0.0_rk
    call state_mass(cc, mass_start)
    call compute_totals(cc, tot0)
@@ -102,6 +109,7 @@ program fabm_box
    call init_output(output_file, output_budgets, 'box driver run: '//trim(cfg))
    bud_total0 = sum(tot0, dim=1)
    record_fluxes = output_budgets
+   call refresh_outputs(t_start)
    call write_output(t_start, tot0)
 
    ! ------------------------------------------------------------------------------------------------ time loop
@@ -109,87 +117,91 @@ program fabm_box
    call system_clock(cstart, crate)
    do istep = 1, nsteps
       t = t_start + (istep - 1)*dt_bio
+      tend = t_start + istep*dt_bio
+      do while (t < tend - time_tol)
+         ! the piece of this step inside one record
+         ir = record_of_time(t)
+         tp1 = min(tend, rec_time(ir + 1))
+         dtp = tp1 - t
 
-      ! 1. transport
-      call system_clock(c0)
-      call state_mass(cc, m0)
-      if (output_budgets) call compute_totals(cc, tot0)
-      br0 = tbud_river; bi0 = tbud_obc_in; bo0 = tbud_obc_out; bp0 = tbud_pe
-      if (transport) then
-         call transport_interval(t, dt_bio, n_int, cc(:, 1:n_int))
-      end if
-      if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after transport')
-      call load_record(record_of_time(t + 0.5_rk*dt_bio))
-      call update_geometry()
-      call state_mass(cc, m1)
-      tr_change = tr_change + (m1 - m0)
-      if (output_budgets) then
+         ! 1. transport
+         call system_clock(c0)
+         call state_mass(cc, m0)
+         call compute_totals(cc, tot0)
+         br0 = tbud_river; bi0 = tbud_obc_in; bo0 = tbud_obc_out; bp0 = tbud_pe; bv0 = tbud_vc
+         if (transport) call transport_interval(t, dtp, n_int, cc(:, 1:n_int))
+         if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after transport')
+         call load_record(ir)
+         call update_geometry()
+         call state_mass(cc, m1)
+         tr_change = tr_change + (m1 - m0)
          call compute_totals(cc, tot1)
-         bud_transport = bud_transport + sum(tot1, dim=1) - sum(tot0, dim=1)
+         bud(:, :, it_transport) = bud(:, :, it_transport) + (tot1 - tot0)
          do q = 1, ncq
-            bud_river(q)   = bud_river(q)   + sum(w_int(q, :)*(tbud_river - br0))
-            bud_obc_in(q)  = bud_obc_in(q)  + sum(w_int(q, :)*(tbud_obc_in - bi0))
-            bud_obc_out(q) = bud_obc_out(q) + sum(w_int(q, :)*(tbud_obc_out - bo0))
-            bud_pe(q)      = bud_pe(q)      + sum(w_int(q, :)*(tbud_pe - bp0))
+            do b = 1, nbox
+               bud(b, q, it_river)   = bud(b, q, it_river)   + sum(w_int(q, :)*(tbud_river(b, :) - br0(b, :)))
+               bud(b, q, it_obc_in)  = bud(b, q, it_obc_in)  + sum(w_int(q, :)*(tbud_obc_in(b, :) - bi0(b, :)))
+               bud(b, q, it_obc_out) = bud(b, q, it_obc_out) + sum(w_int(q, :)*(tbud_obc_out(b, :) - bo0(b, :)))
+               bud(b, q, it_pe)      = bud(b, q, it_pe)      + sum(w_int(q, :)*(tbud_pe(b, :) - bp0(b, :)))
+               bud(b, q, it_vcorr)   = bud(b, q, it_vcorr)   + sum(w_int(q, :)*(tbud_vc(b, :) - bv0(b, :)))
+            end do
          end do
-      end if
-      call system_clock(c1)
-      wall_tr = wall_tr + real(c1 - c0, rk)/crate
+         call system_clock(c1)
+         wall_tr = wall_tr + real(c1 - c0, rk)/crate
 
-      ! 2. sinking
-      if (sinking) then
+         ! 2. sinking
+         if (sinking) then
+            call system_clock(c0)
+            m0 = m1
+            tot0 = tot1
+            t_model = t
+            call link_state_global()
+            call prepare()
+            call vertical_movement(wv)
+            call sinking_step(dtp, n_int, cc(:, 1:n_int), wv)
+            if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after sinking')
+            call state_mass(cc, m1)
+            sk_change = sk_change + (m1 - m0)
+            call compute_totals(cc, tot1)
+            bud(:, :, it_sinking) = bud(:, :, it_sinking) + (tot1 - tot0)
+            call system_clock(c1)
+            wall_sk = wall_sk + real(c1 - c0, rk)/crate
+         end if
+
+         ! 3. FABM
          call system_clock(c0)
          m0 = m1
-         if (output_budgets) tot0 = tot1
-         t_model = t
-         call link_state_global()
-         call prepare()
-         call vertical_movement(wv)
-         call sinking_step(dt_bio, n_int, cc(:, 1:n_int), wv)
-         if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after sinking')
+         tot0 = tot1
+         call bio_step(t, dtp)
          call state_mass(cc, m1)
-         sk_change = sk_change + (m1 - m0)
-         if (output_budgets) then
-            call compute_totals(cc, tot1)
-            bud_sinking = bud_sinking + sum(tot1, dim=1) - sum(tot0, dim=1)
-         end if
-         call system_clock(c1)
-         wall_sk = wall_sk + real(c1 - c0, rk)/crate
-      end if
-
-      ! 3. FABM
-      call system_clock(c0)
-      m0 = m1
-      if (output_budgets) tot0 = tot1
-      call bio_step(t, dt_bio)
-      call state_mass(cc, m1)
-      bio_change = bio_change + (m1 - m0)
-      if (output_budgets) then
+         bio_change = bio_change + (m1 - m0)
          call compute_totals(cc, tot1)
-         bud_bio = bud_bio + sum(tot1, dim=1) - sum(tot0, dim=1)
-         bud_surface = sflux_cq
-         bud_bottom = bflux_cq
-         bud_repair = rep_cq
-      end if
-      call system_clock(c1)
-      wall_bio = wall_bio + real(c1 - c0, rk)/crate
+         bud(:, :, it_bio) = bud(:, :, it_bio) + (tot1 - tot0)
+         bud(:, :, it_surface) = sflux_cq
+         bud(:, :, it_bottom) = bflux_cq
+         bud(:, :, it_repair) = rep_cq
+         call system_clock(c1)
+         wall_bio = wall_bio + real(c1 - c0, rk)/crate
+         t = tp1
+      end do
 
       ! 4. benthic hook (MUSE)
       if (benthic_model /= 'none' .and. mod(istep, benthic_interval) == 0) then
-         call benthic_step(benthic_interval*dt_bio, t + dt_bio, ok)
+         call benthic_step(benthic_interval*dt_bio, tend, ok)
          if (.not. ok) call fatal('fabm_box', 'benthic_step failed')
       end if
 
       if (mod(istep, nout) == 0 .or. istep == nsteps) then
-         if (.not. output_budgets) call compute_totals(cc, tot1)
-         t_model = t + dt_bio
-         call write_output(t + dt_bio, tot1)
+         call compute_totals(cc, tot1)
+         call refresh_outputs(tend)
+         call write_output(tend, tot1)
       end if
       if (mod(istep, max(1, nsteps/10)) == 0) then
-         write (line, '(a,a,a,i3,a)') '  ', model_time_string(t + dt_bio), '  ', nint(100.0*istep/nsteps), ' %'
+         write (line, '(a,a,a,i3,a)') '  ', model_time_string(tend), '  ', nint(100.0*istep/nsteps), ' %'
          call logmsg(trim(line))
       end if
    end do
+   !<--- jsasaki 2026-11-22
    call system_clock(c1)
    wall_tot = real(c1 - cstart, rk)/crate
    call close_output()
@@ -205,33 +217,36 @@ program fabm_box
          nvol_checks, ' record boundaries'
       call logmsg(trim(line))
    end if
+   !---> jsasaki 2026-11-22: review r1 #8 #11: boundary terms incl. volume corrections; per-box budgets in the file
    call state_mass(cc, m1)
    call logmsg('mass budget per state variable (domain; interior units*m3, bed/surface units*m2):')
    call logmsg('  name                      start          end            transport-bnd  transport-res  sinking'// &
                '        bio')
    do j = 1, numc
       if (j <= n_int) then
-         write (line, '(2x,a24,6es15.6)') names(j), mass_start(j), m1(j), &
-            tbud_river(j) + tbud_obc_in(j) - tbud_obc_out(j) + tbud_pe(j), &
-            tr_change(j) - (tbud_river(j) + tbud_obc_in(j) - tbud_obc_out(j) + tbud_pe(j)), &
-            sk_change(j), bio_change(j)
+         bnd = sum(tbud_river(:, j)) + sum(tbud_obc_in(:, j)) - sum(tbud_obc_out(:, j)) + sum(tbud_pe(:, j)) + &
+               sum(tbud_vc(:, j))
+         write (line, '(2x,a24,6es15.6)') names(j), mass_start(j), m1(j), bnd, tr_change(j) - bnd, sk_change(j), &
+            bio_change(j)
       else
          write (line, '(2x,a24,2es15.6,30x,2es15.6)') state_label(j), mass_start(j), m1(j), sk_change(j), bio_change(j)
       end if
       call logmsg(trim(line))
    end do
-   if (output_budgets .and. ncq > 0) then
-      call logmsg('conserved quantities (domain, units*m3): start, end, boundary(river+obc_in-obc_out+pe), '// &
+   if (ncq > 0) then
+      call logmsg('conserved quantities (domain, units*m3): start, end, boundary(river+obc_in-obc_out+pe+vcorr), '// &
                   'transport residual, sinking, bio, surface, bottom, repair')
       call compute_totals(cc, tot1)
       do q = 1, ncq
-         write (line, '(2x,a24,9es13.5)') cq_names(q), bud_total0(q), sum(tot1(:, q)), &
-            bud_river(q) + bud_obc_in(q) - bud_obc_out(q) + bud_pe(q), &
-            bud_transport(q) - (bud_river(q) + bud_obc_in(q) - bud_obc_out(q) + bud_pe(q)), bud_sinking(q), &
-            bud_bio(q), bud_surface(q), bud_bottom(q), bud_repair(q)
+         bnd = sum(bud(:, q, it_river)) + sum(bud(:, q, it_obc_in)) - sum(bud(:, q, it_obc_out)) + &
+               sum(bud(:, q, it_pe)) + sum(bud(:, q, it_vcorr))
+         write (line, '(2x,a24,9es13.5)') cq_names(q), bud_total0(q), sum(tot1(:, q)), bnd, &
+            sum(bud(:, q, it_transport)) - bnd, sum(bud(:, q, it_sinking)), sum(bud(:, q, it_bio)), &
+            sum(bud(:, q, it_surface)), sum(bud(:, q, it_bottom)), sum(bud(:, q, it_repair))
          call logmsg(trim(line))
       end do
    end if
+   !<--- jsasaki 2026-11-22
    write (line, '(a,f10.3,a,f10.3,a,f10.3,a,f10.3,a)') 'wall clock: total ', wall_tot, ' s (transport ', wall_tr, &
       ' s, sinking ', wall_sk, ' s, FABM ', wall_bio, ' s)'
    call logmsg(trim(line))
