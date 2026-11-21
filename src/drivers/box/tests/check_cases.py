@@ -73,6 +73,32 @@ def relax_ref(t, x0, lam, target, dt, ode, rec=3600.0):
     return x
 
 
+def zenith_deg(yday, lon, lat):
+    """ERSEM zenith_angle.F90 (d85513a) for a day of year (review r3 #2)"""
+    iday = int(yday) + 1
+    h = (yday + 1 - iday) * 24.0
+    th0 = np.pi * iday / 182.5
+    th02, th03 = 2 * th0, 3 * th0
+    sundec = (0.006918 - 0.399912 * np.cos(th0) + 0.070257 * np.sin(th0) - 0.006758 * np.cos(th02)
+              + 0.000907 * np.sin(th02) - 0.002697 * np.cos(th03) + 0.001480 * np.sin(th03))
+    d2r = np.pi / 180.0
+    za = ((h - 12.0) * 15.0 + lon) * d2r
+    za = np.sin(lat * d2r) * np.sin(sundec) + np.cos(lat * d2r) * np.cos(sundec) * np.cos(za)
+    return np.arccos(max(0.0, za)) / d2r
+
+
+def stage_quadrature(t, f, dt, ode, rec=3600.0):
+    """integral of f over [0, t] as the scheme evaluates it: one step per piece (steps of dt split at record
+    boundaries), Euler f(s), midpoint RK2 f(s + h/2), classical RK4 (f(s) + 4 f(s + h/2) + f(s + h))/6"""
+    q, s = 0.0, 0.0
+    while s < t - 1e-9:
+        e = min(t, (np.floor(s / dt + 1e-9) + 1) * dt, (np.floor(s / rec + 1e-9) + 1) * rec)
+        h = e - s
+        q += h * {1: f(s), 2: f(s + h / 2), 3: (f(s) + 4 * f(s + h / 2) + f(e)) / 6}[ode]
+        s = e
+    return q
+
+
 def log_count(path, key):
     for line in Path(path).read_text().splitlines():
         if key in line:
@@ -235,7 +261,7 @@ def main(out):
     vf, same = file_volume(out / "epoch73.nc", d["time"][-1:])
     report("epoch73: volume at the exact stop equals the file volume", np.nanmax(abs(d["volume"][-1:] / vf - 1)), 1e-12)
     # two-column fixture with analytic sources (Euler, RK2, RK4); time-dependent input; state-dependent bed flux
-    t0 = 5084521200.0
+    t0 = 5084553600.0   # FIXT_T0 of make_cases.py (2020-01-01 00:00 UTC)
     for ode in (1, 2, 3):
         case = f"fixture_ode{ode}"
         d = load(out / f"{case}_out.nc")
@@ -253,6 +279,19 @@ def main(out):
         report(f"{case}: tracer relaxed to the record temperature (time-dependent input) vs the exact scheme",
                np.max(abs(np.nanmax(x, axis=(1, 2)) / ref - 1)) + np.nanmax(np.nanmax(x, axis=(1, 2)) -
                np.nanmin(x, axis=(1, 2))), 1e-12)
+        # review r3 #2: surface flux 1e-3 x ERSEM zenith angle (varies within a record), at the stage times
+        A = 4.0e6
+        fz = lambda s: 1.0e-3 * zenith_deg(s / 86400.0, 139.8, 35.5)
+        qz = np.array([A * stage_quadrature(x, fz, 73.0, ode) for x in tt])
+        mz = mass(d, "z_c")
+        report(f"{case}: zenith-angle flux: mass vs the scheme's quadrature at the stage times",
+               np.max(abs(mz - qz)) / qz[-1], 1e-10)
+        report(f"{case}: zenith-angle flux: surface budget term vs the same quadrature",
+               np.max(abs(d["z_total_surface_flux"] - qz)) / qz[-1], 1e-10)
+        if ode > 1:
+            qe = np.array([A * stage_quadrature(x, fz, 73.0, 1) for x in tt])
+            report(f"{case}: a frozen stage clock (Euler quadrature) would differ detectably",
+                   np.max(abs(qe - qz)) / qz[-1], 0.0, ok=np.max(abs(qe - qz)) / qz[-1] > 1e-7)
         A = 4.0e6
         ms = mass(d, "s_c")
         report(f"{case}: surface flux: mass - (M0 + F A t), relative", np.max(abs(ms - (ms[0] + 1e-3 * A * tt)) / ms), 1e-12)
@@ -301,6 +340,9 @@ def main(out):
         report(f"ersem ode{ode}: wet cells finite and not fill, dry cells fill", wet_cell_defects(pe), 0.0)
         d = load(pe)
         report(f"ersem ode{ode}: ran to the stop (1 day)", abs(d["time"][-1] - d["time"][0] - 86400.0), 0.0)
+        # review r3 #3: oxygen stays non-negative (repairs clip to the bound; nothing below it is ever accepted)
+        report(f"ersem ode{ode}: pelagic O2 >= 0 in wet cells", -min(np.nanmin(d["O2_o"]), 0.0), 0.0)
+        report(f"ersem ode{ode}: benthic O2 (G2_o) >= 0", -min(np.nanmin(d["G2_o"]), 0.0), 0.0)
         for q in ("total_phosphorus", "total_silicate"):
             t = d[q + "_total"]
             report(f"ersem ode{ode}: {q} (incl. bed) conserved, relative", np.max(abs(t / t[0] - 1)), 1e-12)

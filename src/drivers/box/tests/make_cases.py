@@ -160,7 +160,8 @@ YAML2 = """instances:
 """
 
 EPOCH_REF = "seconds since 1858-11-17 00:00:00"
-EPOCH_T0 = 5084521200.0     # 2020-01-01 as in the Tokyo Bay operators
+EPOCH_T0 = 5084521200.0     # 2019-12-31 15:00 UTC (2020-01-01 00:00 JST), the start of the Tokyo Bay operators
+FIXT_T0 = 5084553600.0      # 2020-01-01 00:00 UTC: daytime in Japan, so the zenith angle varies (review r3 #2)
 
 
 def epoch_date(t):
@@ -203,6 +204,18 @@ YAML_FIXTURE = """instances:
   bf_flux:
     model: external_bottom_flux
     coupling:\n      target: bf/c\n      flux: fb/data
+  # review r3 #2: a surface flux proportional to ERSEM's zenith angle, which varies within a record: the mass
+  # it adds is the scheme's quadrature of the zenith angle at the stage times (a frozen stage clock fails)
+  zen:
+    model: ersem/zenith_angle
+  z:
+    model: bb/passive
+    parameters:\n      conserved: true
+    initialization:\n      c: 0.0
+  z_flux:
+    model: external_surface_flux
+    coupling:\n      target: z/c\n      flux: zen/zenithA
+    parameters:\n      scale_factor: 1.0e-3
   # review r2 #3: x relaxes towards the operator temperature, which changes at every record boundary
   x:
     model: bb/passive
@@ -421,19 +434,19 @@ def main(out):
     for r in range(nrecf):
         tempf[r] = 10.0 + 2.0 * r          # review r2 #3: time-dependent input, constant within a record
     write_operator(out / "fixture.nc", areaf, kbf, lkf, qab, qba, wup, wdn, kcf, np.zeros((nrecf, 0, 3)), [],
-                   np.zeros((nrecf, 2)), volf, nrecf, ref=epoch_ref, t0=epoch_t0, temp=tempf)
+                   np.zeros((nrecf, 2)), volf, nrecf, ref=epoch_ref, t0=FIXT_T0, temp=tempf)
     (out / "fixture.yaml").write_text(YAML_FIXTURE)
     (out / "repair.yaml").write_text(YAML_REPAIR)
     nf = int(nrecf * REC // dt73)
     for ode in (1, 2, 3):
         (out / f"fixture_ode{ode}.nml").write_text(nml(f"fixture_ode{ode}", "fixture.nc", "fixture.yaml",
-            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nrecf * REC)}'\n ode_method = {ode}\n"
+            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(FIXT_T0 + nrecf * REC)}'\n ode_method = {ode}\n"
                       " adaptive_dt = .true.\n repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'",
             output_interval=dt73 * 10))
 
     for ode in (1, 2, 3):   # review r2 #1 #3: repair under every scheme (RK: Euler fallback at the floor)
         (out / f"repair_ode{ode}.nml").write_text(nml(f"repair_ode{ode}", "fixture.nc", "repair.yaml",
-            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(epoch_t0 + nrecf * REC)}'\n ode_method = {ode}\n"
+            extra_run=f"dt_bio = {dt73}\n stop = '{epoch_date(FIXT_T0 + nrecf * REC)}'\n ode_method = {ode}\n"
                       " adaptive_dt = .true.\n repair_state = .true.\n min_dt_fraction = 0.0625\n closure = 'twoway'",
             output_interval=dt73 * 10))
 
