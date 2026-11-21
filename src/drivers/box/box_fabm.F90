@@ -1,0 +1,766 @@
+! Box driver for FABM: FABM coupling (initialisation, environment, right-hand side, ODE step with the validity
+! policy of the 0-D driver, conserved quantities, vertical movement, MUSE extension points).
+!
+! State layout: cc(0:ncell-1, numc), cell c = (b-1)*nlayer + k-1 (box_shared), columns 1..n_int interior,
+! n_int+1..n_int+n_bt bottom (held at the bottom cell of each box), then surface (held at the surface cell).
+! Entries that are not used (slots below the bed; bottom/surface columns off their cell) hold unused_value (1) so
+! that Patankar schemes, which divide by the state, see a harmless positive number; they are never output.
+! Rates from FABM are per second; the ODE step uses dt in seconds (no per-day scaling anywhere in the host).
+
+#undef REALTYPE
+#undef _ZERO_
+#undef _ONE_
+#define REALTYPE real(rk)
+#define _ZERO_ 0._rk
+#define _ONE_  1._rk
+
+module box_fabm
+
+   use fabm
+   use fabm_types, only: output_none
+   use box_shared
+
+   implicit none
+
+   private
+   public init_fabm, initialize_state, bio_step, link_state_global, prepare, vertical_movement, compute_totals, state_mass, &
+          check_finite_used, benthic_step, report_bio_statistics
+   public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
+   public rep_mass, rep_cq, sflux_cq, bflux_cq, record_fluxes
+   ! MUSE extension points (design 5.4)
+   public bottom_slot, bottom_cell_index, bottom_cell_thickness, bottom_cell_volume, bed_area, interior_index, &
+          bottom_cell_value, set_bottom_cell_value
+
+   class (type_fabm_model), pointer, save :: model => null()
+   integer :: n_int = 0, n_bt = 0, n_sf = 0, numc = 0, ncq = 0
+   real(rk), allocatable, target :: cc(:,:)               ! (0:ncell-1, numc)
+   real(rk), allocatable, target :: bt_work(:,:), sf_work(:,:)
+   real(rk), allocatable :: w_int(:,:), w_bt(:,:), w_sf(:,:)   ! conserved-quantity weights (ncq, n)
+   character(len=64), allocatable :: cq_names(:), cq_units(:)
+   real(rk), target :: yearday = 0.0_rk, days_in_year = 365.0_rk, calendar_year = 1970.0_rk
+   real(rk) :: t_model = 0.0_rk
+   integer :: ode = 1
+   logical :: adaptive = .true., repair = .false.
+   real(rk) :: dt_nominal = 600.0_rk, min_fraction = 1.0e-6_rk
+
+   ! constants linked by name (&box_env)
+   type type_const_field
+      real(rk), allocatable :: a3(:,:)
+      real(rk), allocatable :: a2(:)
+      real(rk), pointer :: s => null()
+   end type
+   type (type_const_field), allocatable, target :: consts(:)
+
+   ! statistics and signed repair mass
+   integer(kind=8) :: n_substep_events = 0, n_clip_events = 0, n_invalid = 0, n_nonfinite = 0
+   integer :: max_depth = 0
+   real(rk) :: smallest_dt = huge(1.0_rk)
+   real(rk), allocatable :: rep_mass(:)     ! (numc) signed mass added by repairs (interior: units*m3; bed: units*m2*m2)
+   real(rk), allocatable :: rep_cq(:)       ! (ncq) signed conserved quantity added by repairs
+   ! surface and bottom (pelagic interface) fluxes of conserved quantities, integrated with the first-stage rates
+   ! (exact for Euler, an estimate for multi-stage schemes)
+   real(rk), allocatable :: sflux_cq(:), bflux_cq(:)
+   logical :: record_fluxes = .false., capture = .false., captured = .false.
+   real(rk), allocatable :: sflux_now(:), bflux_now(:)
+
+contains
+
+#include "ode_solvers_template.F90"
+
+   ! ===============================================================================================================
+   subroutine init_fabm(yaml, dt, ode_method, adaptive_dt, min_dt_fraction, repair_state, env_names, env_values, &
+                        diag_names)
+      character(len=*), intent(in) :: yaml
+      real(rk),         intent(in) :: dt, min_dt_fraction
+      integer,          intent(in) :: ode_method
+      logical,          intent(in) :: adaptive_dt, repair_state
+      character(len=*), intent(in) :: env_names(:), diag_names(:)
+      real(rk),         intent(in) :: env_values(:)
+      integer :: i, j, b, n
+      type (type_fabm_interior_variable_id)   :: iid
+      type (type_fabm_horizontal_variable_id) :: hid
+      type (type_fabm_scalar_variable_id)     :: sid
+      logical :: all_diag
+
+      ode = ode_method
+      adaptive = adaptive_dt
+      repair = repair_state
+      dt_nominal = dt
+      min_fraction = min_dt_fraction
+
+      model => fabm_create_model(trim(yaml))
+      n_int = size(model%interior_state_variables)
+      n_bt  = size(model%bottom_state_variables)
+      n_sf  = size(model%surface_state_variables)
+      numc  = n_int + n_bt + n_sf
+      ncq   = size(model%conserved_quantities)
+      call logmsg('FABM: interior/bottom/surface state variables: ')
+      write (stdout, '(3x,3(i0,1x),a,i0)') n_int, n_bt, n_sf, ' conserved quantities: ', ncq
+
+      call model%set_domain(nlayer, nbox, seconds_per_time_unit=1.0_rk)
+      call model%set_bottom_index(kb)
+
+      allocate(cc(0:ncell-1, numc), bt_work(nbox, n_bt), sf_work(nbox, n_sf))
+      cc = unused_value
+      bt_work = 0.0_rk
+      sf_work = 0.0_rk
+      call link_state_global()
+
+      ! environment from the box operator (box_shared arrays, slot order)
+      call model%link_interior_data(fabm_standard_variables%temperature, temp)
+      call model%link_interior_data(fabm_standard_variables%practical_salinity, salt)
+      call model%link_interior_data(fabm_standard_variables%density, rho)
+      call model%link_interior_data(fabm_standard_variables%cell_thickness, thick)
+      call model%link_interior_data(fabm_standard_variables%depth, zdepth)
+      call model%link_interior_data(fabm_standard_variables%pressure, pres)
+      call model%link_horizontal_data(fabm_standard_variables%surface_downwelling_shortwave_flux, swrad)
+      call model%link_horizontal_data(fabm_standard_variables%wind_speed, wind)
+      call model%link_horizontal_data(fabm_standard_variables%bottom_stress, taub)
+      call model%link_horizontal_data(fabm_standard_variables%surface_air_pressure, pair)
+      call model%link_horizontal_data(fabm_standard_variables%surface_temperature, sst)
+      call model%link_horizontal_data(fabm_standard_variables%latitude, lat)
+      call model%link_horizontal_data(fabm_standard_variables%longitude, lon)
+      call model%link_horizontal_data(fabm_standard_variables%bottom_depth, hcol)
+      call model%link_horizontal_data(fabm_standard_variables%bottom_depth_below_geoid, hcol)
+      call model%link_scalar(fabm_standard_variables%number_of_days_since_start_of_the_year, yearday)
+      call model%link_scalar(fabm_standard_variables%number_of_days_in_year, days_in_year)
+      call model%link_scalar(fabm_standard_variables%calendar_year, calendar_year)
+
+      ! user constants by name (&box_env); later links take precedence over the operator environment
+      n = count(len_trim(env_names) > 0)
+      allocate(consts(n))
+      j = 0
+      do i = 1, size(env_names)
+         if (len_trim(env_names(i)) == 0) cycle
+         j = j + 1
+         iid = model%get_interior_variable_id(trim(env_names(i)))
+         if (associated(iid%variable)) then
+            allocate(consts(j)%a3(nlayer, nbox))
+            consts(j)%a3 = env_values(i)
+            call model%link_interior_data(iid, consts(j)%a3)
+            call logmsg('  constant (interior) '//trim(env_names(i)))
+            cycle
+         end if
+         hid = model%get_horizontal_variable_id(trim(env_names(i)))
+         if (associated(hid%variable)) then
+            allocate(consts(j)%a2(nbox))
+            consts(j)%a2 = env_values(i)
+            call model%link_horizontal_data(hid, consts(j)%a2)
+            call logmsg('  constant (horizontal) '//trim(env_names(i)))
+            cycle
+         end if
+         sid = model%get_scalar_variable_id(trim(env_names(i)))
+         if (associated(sid%variable)) then
+            allocate(consts(j)%s)
+            consts(j)%s = env_values(i)
+            call model%link_scalar(sid, consts(j)%s)
+            call logmsg('  constant (scalar) '//trim(env_names(i)))
+            cycle
+         end if
+         call fatal('init_fabm', 'box_env: no FABM variable named '//trim(env_names(i)))
+      end do
+
+      ! diagnostics to save
+      all_diag = any(diag_names == 'all')
+      do i = 1, size(model%interior_diagnostic_variables)
+         if (all_diag .or. any(diag_names == model%interior_diagnostic_variables(i)%name)) then
+            if (model%interior_diagnostic_variables(i)%output /= output_none) &
+               model%interior_diagnostic_variables(i)%save = .true.
+         end if
+      end do
+      do i = 1, size(model%horizontal_diagnostic_variables)
+         if (all_diag .or. any(diag_names == model%horizontal_diagnostic_variables(i)%name)) then
+            if (model%horizontal_diagnostic_variables(i)%output /= output_none) &
+               model%horizontal_diagnostic_variables(i)%save = .true.
+         end if
+      end do
+
+      call model%start()
+
+      allocate(rep_mass(numc), rep_cq(ncq), sflux_cq(ncq), bflux_cq(ncq), sflux_now(ncq), bflux_now(ncq))
+      rep_mass = 0.0_rk; rep_cq = 0.0_rk; sflux_cq = 0.0_rk; bflux_cq = 0.0_rk
+      allocate(cq_names(ncq), cq_units(ncq))
+      do i = 1, ncq
+         cq_names(i) = model%conserved_quantities(i)%name
+         cq_units(i) = model%conserved_quantities(i)%units
+      end do
+
+      ! report the module time-scales: the host never rescales rates (the 86400x unit defect class, review 6)
+      call logmsg('FABM rates are per second; the host integrates them with dt in seconds (no per-day scaling).')
+   end subroutine init_fabm
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine initialize_state()
+      integer :: b
+      call link_state_global()
+      do b = 1, nbox
+         call model%initialize_interior_state(kb(b), nlayer, b)
+      end do
+      do b = 1, nbox
+         call model%initialize_bottom_state(b)
+         call model%initialize_surface_state(b)
+      end do
+      call store_horizontal(cc)
+      call fill_unused(cc)
+      call compute_weights()
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine link_state_global()
+      call link_state(cc)
+   end subroutine
+
+   subroutine link_state(c)
+      ! interior: FABM points straight into c; bottom/surface: copied to the work arrays at the bottom/surface cell
+      real(rk), target, intent(in) :: c(nlayer, nbox, numc)
+      integer :: b
+      call model%link_all_interior_state_data(c(:, :, 1:n_int))
+      do b = 1, nbox
+         if (n_bt > 0) bt_work(b, :) = c(kb(b), b, n_int+1:n_int+n_bt)
+         if (n_sf > 0) sf_work(b, :) = c(nlayer, b, n_int+n_bt+1:numc)
+      end do
+      call model%link_all_bottom_state_data(bt_work)
+      call model%link_all_surface_state_data(sf_work)
+   end subroutine
+
+   subroutine store_horizontal(c)
+      ! copy the bottom/surface work arrays back into the state (after FABM initialised or repaired them)
+      real(rk), intent(inout) :: c(nlayer, nbox, numc)
+      integer :: b
+      do b = 1, nbox
+         if (n_bt > 0) c(kb(b), b, n_int+1:n_int+n_bt) = bt_work(b, :)
+         if (n_sf > 0) c(nlayer, b, n_int+n_bt+1:numc) = sf_work(b, :)
+      end do
+   end subroutine
+
+   subroutine fill_unused(c)
+      real(rk), intent(inout) :: c(nlayer, nbox, numc)
+      integer :: b, k
+      do b = 1, nbox
+         do k = 1, nlayer
+            if (k < kb(b)) c(k, b, :) = unused_value
+            if (k /= kb(b)) c(k, b, n_int+1:n_int+n_bt) = unused_value
+            if (k /= nlayer) c(k, b, n_int+n_bt+1:numc) = unused_value
+         end do
+      end do
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine prepare()
+      ! update the time scalars and let FABM prepare its inputs (light, column integrals, diagnostics)
+      integer :: y, m, d
+      real(rk) :: secs
+      call model_time_to_calendar(t_model, y, m, d, secs, yearday, days_in_year)
+      calendar_year = y
+      call model%prepare_inputs(t_model, y, m, d, secs)
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine get_rhs(first, numc_, ni, c, rhs)
+      logical,  intent(in)  :: first
+      integer,  intent(in)  :: numc_, ni
+      real(rk), intent(in)  :: c(0:ni, 1:numc_)
+      real(rk), intent(out) :: rhs(0:ni, 1:numc_)
+      call rhs_impl(c, rhs)
+   end subroutine
+
+   subroutine rhs_impl(c, rhs)
+      real(rk), target, intent(in) :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: rhs(nlayer, nbox, numc)
+      real(rk) :: fpel(n_int), fsf(n_sf), fben(n_bt), dy(nlayer, n_int)
+      integer :: b, n, k0, q
+      rhs = 0.0_rk
+      call link_state(c)
+      call prepare()
+      if (capture) then
+         sflux_now = 0.0_rk
+         bflux_now = 0.0_rk
+      end if
+      do b = 1, nbox
+         k0 = kb(b)
+         n = nlayer - k0 + 1
+         fpel = 0.0_rk
+         fsf = 0.0_rk
+         call model%get_surface_sources(b, fpel, fsf)
+         rhs(nlayer, b, 1:n_int) = rhs(nlayer, b, 1:n_int) + fpel/thick(nlayer, b)
+         if (n_sf > 0) rhs(nlayer, b, n_int+n_bt+1:numc) = fsf
+         if (capture) then
+            do q = 1, ncq
+               sflux_now(q) = sflux_now(q) + area(b)*(sum(w_int(q, :)*fpel) + sum(w_sf(q, :)*fsf))
+            end do
+         end if
+         fpel = 0.0_rk
+         fben = 0.0_rk
+         call model%get_bottom_sources(b, fpel, fben)
+         rhs(k0, b, 1:n_int) = rhs(k0, b, 1:n_int) + fpel/thick(k0, b)
+         if (n_bt > 0) rhs(k0, b, n_int+1:n_int+n_bt) = fben
+         if (capture) then
+            do q = 1, ncq
+               bflux_now(q) = bflux_now(q) + area(b)*(sum(w_int(q, :)*fpel) + sum(w_bt(q, :)*fben))
+            end do
+         end if
+         dy(1:n, :) = 0.0_rk
+         call model%get_interior_sources(k0, nlayer, b, dy(1:n, :))
+         rhs(k0:nlayer, b, 1:n_int) = rhs(k0:nlayer, b, 1:n_int) + dy(1:n, :)
+      end do
+      if (capture) then
+         capture = .false.
+         captured = .true.
+      end if
+      call model%finalize_outputs()
+   end subroutine rhs_impl
+
+   subroutine get_ppdd(first, numc_, ni, c, pp, dd)
+      logical,  intent(in)  :: first
+      integer,  intent(in)  :: numc_, ni
+      real(rk), intent(in)  :: c(0:ni, 1:numc_)
+      real(rk), intent(out) :: pp(0:ni, 1:numc_, 1:numc_), dd(0:ni, 1:numc_, 1:numc_)
+      call ppdd_impl(c, pp, dd)
+   end subroutine
+
+   subroutine ppdd_impl(c, pp, dd)
+      ! production/destruction matrices for the Patankar schemes; surface fluxes (which FABM provides only as
+      ! rates) enter the diagonal as a pure source (> 0) or a pure sink (< 0)
+      real(rk), target, intent(in) :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: pp(nlayer, nbox, numc, numc), dd(nlayer, nbox, numc, numc)
+      real(rk) :: fpel(n_int), fsf(n_sf), ppi(nlayer, n_int, n_int), ddi(nlayer, n_int, n_int)
+      real(rk) :: ppb(numc, numc), ddb(numc, numc)
+      integer :: b, n, k0, j, ks
+      pp = 0.0_rk
+      dd = 0.0_rk
+      call link_state(c)
+      call prepare()
+      do b = 1, nbox
+         k0 = kb(b)
+         n = nlayer - k0 + 1
+         fpel = 0.0_rk
+         fsf = 0.0_rk
+         call model%get_surface_sources(b, fpel, fsf)
+         do j = 1, n_int
+            if (fpel(j) > 0.0_rk) then
+               pp(nlayer, b, j, j) = pp(nlayer, b, j, j) + fpel(j)/thick(nlayer, b)
+            else
+               dd(nlayer, b, j, j) = dd(nlayer, b, j, j) - fpel(j)/thick(nlayer, b)
+            end if
+         end do
+         do j = 1, n_sf
+            ks = n_int + n_bt + j
+            if (fsf(j) > 0.0_rk) then
+               pp(nlayer, b, ks, ks) = pp(nlayer, b, ks, ks) + fsf(j)
+            else
+               dd(nlayer, b, ks, ks) = dd(nlayer, b, ks, ks) - fsf(j)
+            end if
+         end do
+         ppb = 0.0_rk
+         ddb = 0.0_rk
+         call model%get_bottom_sources(b, ppb, ddb, n_int)
+         ppb(1:n_int, :) = ppb(1:n_int, :)/thick(k0, b)
+         ddb(1:n_int, :) = ddb(1:n_int, :)/thick(k0, b)
+         pp(k0, b, :, :) = pp(k0, b, :, :) + ppb
+         dd(k0, b, :, :) = dd(k0, b, :, :) + ddb
+         ppi(1:n, :, :) = 0.0_rk
+         ddi(1:n, :, :) = 0.0_rk
+         call model%get_interior_sources(k0, nlayer, b, ppi(1:n, :, :), ddi(1:n, :, :))
+         pp(k0:nlayer, b, 1:n_int, 1:n_int) = pp(k0:nlayer, b, 1:n_int, 1:n_int) + ppi(1:n, :, :)
+         dd(k0:nlayer, b, 1:n_int, 1:n_int) = dd(k0:nlayer, b, 1:n_int, 1:n_int) + ddi(1:n, :, :)
+      end do
+      call model%finalize_outputs()
+   end subroutine ppdd_impl
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   integer function check_finite_used(c)
+      ! first non-finite used entry (column index), or 0
+      real(rk), intent(in) :: c(nlayer, nbox, numc)
+      integer :: b, k, j
+      check_finite_used = 0
+      do j = 1, numc
+         do b = 1, nbox
+            do k = kb(b), nlayer
+               if (j > n_int .and. j <= n_int + n_bt .and. k /= kb(b)) cycle
+               if (j > n_int + n_bt .and. k /= nlayer) cycle
+               if (c(k, b, j) /= c(k, b, j) .or. abs(c(k, b, j)) > huge(1.0_rk)) then
+                  check_finite_used = j
+                  return
+               end if
+            end do
+         end do
+      end do
+   end function
+
+   logical function state_is_valid()
+      ! validity WITHOUT repair; never modifies the state
+      logical :: ok
+      integer :: b
+      state_is_valid = .false.
+      if (check_finite_used(cc) /= 0) then
+         n_nonfinite = n_nonfinite + 1
+         return
+      end if
+      call link_state_global()
+      mute_log = .true.
+      ok = .true.
+      do b = 1, nbox
+         call model%check_interior_state(kb(b), nlayer, b, .false., ok)
+         if (.not. ok) exit
+      end do
+      if (ok) then
+         do b = 1, nbox
+            call model%check_bottom_state(b, .false., ok)
+            if (.not. ok) exit
+            call model%check_surface_state(b, .false., ok)
+            if (.not. ok) exit
+         end do
+      end if
+      mute_log = .false.
+      state_is_valid = ok
+      if (.not. ok) n_invalid = n_invalid + 1
+   end function
+
+   subroutine repair_now()
+      ! clip with FABM's repair, counting the signed mass that the repair created (never silent)
+      real(rk) :: m0(numc), m1(numc), t0(nbox, ncq), t1(nbox, ncq)
+      logical :: ok
+      integer :: b
+      call state_mass(cc, m0)
+      call compute_totals(cc, t0)
+      call link_state_global()
+      do b = 1, nbox
+         call model%check_interior_state(kb(b), nlayer, b, .true., ok)
+         call model%check_bottom_state(b, .true., ok)
+         call model%check_surface_state(b, .true., ok)
+      end do
+      call store_horizontal(cc)
+      call state_mass(cc, m1)
+      call compute_totals(cc, t1)
+      rep_mass = rep_mass + (m1 - m0)
+      rep_cq = rep_cq + sum(t1 - t0, dim=1)
+      n_clip_events = n_clip_events + 1
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine bio_step(t, dt)
+      ! advance the FABM state by dt (s) at model time t; adaptive halving instead of clipping (0-D driver policy)
+      real(rk), intent(in) :: t, dt
+      logical :: ok
+      integer :: j
+      t_model = t
+      if (adaptive) then
+         call integrate_step(dt, 0)
+      else
+         call one_step(dt)
+         if (.not. state_is_valid()) then
+            if (.not. repair) call fatal('bio_step', 'state variable values are invalid and repair is not allowed. '// &
+               'Set adaptive_dt = .true. to retry the step at dt/2 (keeps the scheme and creates no mass), or '// &
+               'repair_state = .true. to clip (the repaired mass is counted and reported).')
+            call repair_now()
+            if (.not. state_is_valid()) call fatal('bio_step', 'the repaired state is still invalid')
+         end if
+      end if
+      j = check_finite_used(cc)
+      if (j /= 0) call fatal('bio_step', 'a state variable became NaN or Inf: '//trim(state_name(j)))
+      call link_state_global()
+   end subroutine bio_step
+
+   subroutine one_step(h)
+      real(rk), intent(in) :: h
+      ! the first right-hand side the scheme evaluates (the rates of the current state) records the interface
+      ! fluxes of the conserved quantities; Patankar schemes (get_ppdd) do not record them
+      capture = record_fluxes
+      captured = .false.
+      call ode_solver(ode, numc, ncell-1, h, cc, get_rhs, get_ppdd)
+      capture = .false.
+      if (captured) then
+         sflux_cq = sflux_cq + h*sflux_now
+         bflux_cq = bflux_cq + h*bflux_now
+      end if
+      call fill_unused(cc)
+      call link_state_global()
+   end subroutine
+
+   recursive subroutine integrate_step(h, depth)
+      real(rk), intent(in) :: h
+      integer,  intent(in) :: depth
+      real(rk), allocatable :: c_saved(:,:), sf_saved(:), bf_saved(:)
+      character(len=32) :: hstr
+
+      allocate(c_saved(0:ncell-1, numc), sf_saved(ncq), bf_saved(ncq))
+      c_saved = cc
+      sf_saved = sflux_cq
+      bf_saved = bflux_cq
+      call one_step(h)
+      if (state_is_valid()) then
+         smallest_dt = min(smallest_dt, h)
+         max_depth = max(max_depth, depth)
+         return
+      end if
+      if (h*0.5_rk < dt_nominal*min_fraction .and. .not. repair) call report_invalid(c_saved, h)
+      cc = c_saved
+      sflux_cq = sf_saved
+      bflux_cq = bf_saved
+      call link_state_global()
+      if (h*0.5_rk < dt_nominal*min_fraction .or. .not. (h*0.5_rk > 0.0_rk .and. h*0.5_rk < h)) then
+         if (repair) then
+            call one_step(h)
+            call repair_now()
+            smallest_dt = min(smallest_dt, h)
+            if (.not. state_is_valid()) call fatal('integrate_step', 'the repaired state is still invalid')
+            return
+         end if
+         write (hstr, '(g0)') h
+         call fatal('integrate_step', 'no admissible step exists at dt='//trim(hstr)//' s: halving reached '// &
+            'min_dt_fraction and the state is STILL invalid (a sink that does not vanish with its own substrate?). '// &
+            'First invalid state: '//trim(first_muted_message))
+      end if
+      if (depth == 0) n_substep_events = n_substep_events + 1
+      call integrate_step(h*0.5_rk, depth + 1)
+      call integrate_step(h*0.5_rk, depth + 1)
+   end subroutine integrate_step
+
+   subroutine report_invalid(c0, h)
+      ! the entries that left their valid range in the rejected step: value before, after and the implied rate
+      real(rk), intent(in) :: c0(nlayer, nbox, numc), h
+      real(rk) :: c1(nlayer, nbox, numc), vmin
+      integer :: j, b, k, n
+      character(len=256) :: line
+      c1 = reshape(cc, (/nlayer, nbox, numc/))
+      n = 0
+      do j = 1, numc
+         if (j <= n_int) then
+            vmin = model%interior_state_variables(j)%minimum
+         else if (j <= n_int + n_bt) then
+            vmin = model%bottom_state_variables(j - n_int)%minimum
+         else
+            vmin = model%surface_state_variables(j - n_int - n_bt)%minimum
+         end if
+         do b = 1, nbox
+            do k = kb(b), nlayer
+               if (j > n_int .and. j <= n_int + n_bt .and. k /= kb(b)) cycle
+               if (j > n_int + n_bt .and. k /= nlayer) cycle
+               if (c1(k, b, j) < vmin .or. c1(k, b, j) /= c1(k, b, j)) then
+                  n = n + 1
+                  if (n <= 10) then
+                     write (line, '(a,a,i0,a,i0,a,es12.4,a,es12.4,a,es12.4,a)') trim(state_name(j)), ' box ', b, ' slot ', k, ': ', &
+                        c0(k, b, j), ' -> ', c1(k, b, j), ' (rate ', (c1(k, b, j) - c0(k, b, j))/h, ' s-1)'
+                     call logmsg(trim(line))
+                  end if
+               end if
+            end do
+         end do
+      end do
+   end subroutine
+
+   character(len=64) function state_name(j)
+      integer, intent(in) :: j
+      if (j <= n_int) then
+         state_name = model%interior_state_variables(j)%name
+      else if (j <= n_int + n_bt) then
+         state_name = model%bottom_state_variables(j - n_int)%name
+      else
+         state_name = model%surface_state_variables(j - n_int - n_bt)%name
+      end if
+   end function
+
+   subroutine report_bio_statistics()
+      character(len=256) :: line
+      integer :: j
+      write (line, '(a,i0,a,i0,a,es10.3,a)') 'bio step: halved steps = ', n_substep_events, ', deepest halving = ', &
+         max_depth, ', smallest dt = ', smallest_dt, ' s'
+      call logmsg(trim(line))
+      write (line, '(a,i0,a,i0,a,i0)') 'bio step: invalid-state detections = ', n_invalid, ', non-finite = ', &
+         n_nonfinite, ', repairs (clipping) = ', n_clip_events
+      call logmsg(trim(line))
+      if (n_clip_events > 0) then
+         call logmsg('bio step: WARNING -- the state was repaired; signed mass created by the repairs:')
+         do j = 1, numc
+            if (rep_mass(j) /= 0.0_rk) then
+               write (line, '(4x,a,es14.6)') trim(state_name(j))//' ', rep_mass(j)
+               call logmsg(trim(line))
+            end if
+         end do
+      end if
+      if (len_trim(first_muted_message) > 0) call logmsg('bio step: first invalid state: '//trim(first_muted_message))
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine compute_weights()
+      ! weights of every state variable in every conserved quantity (FABM conserved quantities are weighted sums of
+      ! state variables); used for budgets of transported mass. Checked against FABM's own totals for the state.
+      real(rk), allocatable, target :: cw(:,:,:), bw(:,:), sw(:,:)
+      real(rk) :: s(nlayer, ncq), s0(nlayer, ncq), h(ncq), h0(ncq), tfabm(ncq), tw(nbox, ncq), err, scale
+      integer :: j, b, k, n
+      character(len=256) :: line
+      allocate(w_int(ncq, n_int), w_bt(ncq, n_bt), w_sf(ncq, n_sf))
+      allocate(cw(nlayer, nbox, n_int), bw(nbox, n_bt), sw(nbox, n_sf))
+      ! perturb the actual state by one unit per variable (weighted sums are computed in prepare_inputs, so it is
+      ! called for every evaluation; a perturbation of a realistic state keeps the models' diagnostics finite)
+      call copy_state(cc, cw, bw, sw)
+      call model%link_all_interior_state_data(cw)
+      call model%link_all_bottom_state_data(bw)
+      call model%link_all_surface_state_data(sw)
+      n = nlayer - kb(1) + 1
+      call prepare()
+      call model%get_interior_conserved_quantities(kb(1), nlayer, 1, s0(1:n, :))
+      call model%get_horizontal_conserved_quantities(1, h0)
+      do j = 1, n_int
+         cw(:, :, j) = cw(:, :, j) + 1.0_rk
+         call prepare()
+         call model%get_interior_conserved_quantities(kb(1), nlayer, 1, s(1:n, :))
+         w_int(:, j) = s(n, :) - s0(n, :)
+         cw(:, :, j) = cw(:, :, j) - 1.0_rk
+      end do
+      do j = 1, n_bt
+         bw(:, j) = bw(:, j) + 1.0_rk
+         call prepare()
+         call model%get_horizontal_conserved_quantities(1, h)
+         w_bt(:, j) = h - h0
+         bw(:, j) = bw(:, j) - 1.0_rk
+      end do
+      do j = 1, n_sf
+         sw(:, j) = sw(:, j) + 1.0_rk
+         call prepare()
+         call model%get_horizontal_conserved_quantities(1, h)
+         w_sf(:, j) = h - h0
+         sw(:, j) = sw(:, j) - 1.0_rk
+      end do
+      call link_state_global()
+      call prepare()
+      ! check: FABM's totals of the actual state against the weights
+      tfabm = 0.0_rk
+      do b = 1, nbox
+         n = nlayer - kb(b) + 1
+         call model%get_interior_conserved_quantities(kb(b), nlayer, b, s(1:n, :))
+         call model%get_horizontal_conserved_quantities(b, h)
+         do k = 1, n
+            tfabm = tfabm + vol(kb(b) + k - 1, b)*s(k, :)
+         end do
+         tfabm = tfabm + area(b)*h
+      end do
+      call compute_totals(cc, tw)
+      call logmsg('Conserved quantities (domain totals at the start; weights checked against FABM):')
+      do j = 1, ncq
+         scale = max(abs(tfabm(j)), tiny(1.0_rk))
+         err = abs(sum(tw(:, j)) - tfabm(j))/scale
+         write (line, '(3x,a,es16.8,a,es9.2)') trim(cq_names(j))//' ['//trim(cq_units(j))//' m3]: ', tfabm(j), &
+            '  rel. difference of the weighted sum: ', err
+         call logmsg(trim(line))
+         if (err > 1.0e-10_rk) call logmsg('   WARNING: the conserved quantity is not a linear sum of the states')
+      end do
+   end subroutine compute_weights
+
+   subroutine copy_state(c, ci, cb, cs)
+      real(rk), intent(in)  :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: ci(nlayer, nbox, n_int), cb(nbox, n_bt), cs(nbox, n_sf)
+      integer :: b
+      ci = c(:, :, 1:n_int)
+      do b = 1, nbox
+         if (n_bt > 0) cb(b, :) = c(kb(b), b, n_int+1:n_int+n_bt)
+         if (n_sf > 0) cs(b, :) = c(nlayer, b, n_int+n_bt+1:numc)
+      end do
+   end subroutine
+
+   subroutine compute_totals(c, tot)
+      ! totals per box of every conserved quantity (interior: concentration * volume; interfaces: * area)
+      real(rk), intent(in)  :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: tot(nbox, ncq)
+      integer :: b, k, q
+      tot = 0.0_rk
+      do b = 1, nbox
+         do q = 1, ncq
+            do k = kb(b), nlayer
+               tot(b, q) = tot(b, q) + vol(k, b)*sum(w_int(q, :)*c(k, b, 1:n_int))
+            end do
+            if (n_bt > 0) tot(b, q) = tot(b, q) + area(b)*sum(w_bt(q, :)*c(kb(b), b, n_int+1:n_int+n_bt))
+            if (n_sf > 0) tot(b, q) = tot(b, q) + area(b)*sum(w_sf(q, :)*c(nlayer, b, n_int+n_bt+1:numc))
+         end do
+      end do
+   end subroutine
+
+   subroutine state_mass(c, m)
+      ! domain mass of every state variable (interior: * volume; bottom/surface: * area)
+      real(rk), intent(in)  :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: m(numc)
+      integer :: b, j
+      m = 0.0_rk
+      do b = 1, nbox
+         do j = 1, n_int
+            m(j) = m(j) + sum(vol(kb(b):nlayer, b)*c(kb(b):nlayer, b, j))
+         end do
+         do j = n_int + 1, n_int + n_bt
+            m(j) = m(j) + area(b)*c(kb(b), b, j)
+         end do
+         do j = n_int + n_bt + 1, numc
+            m(j) = m(j) + area(b)*c(nlayer, b, j)
+         end do
+      end do
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   subroutine vertical_movement(w)
+      ! FABM vertical velocities (m s-1, positive up) of the interior state, slot order; call after prepare()
+      real(rk), intent(out) :: w(nlayer, nbox, n_int)
+      integer :: b, n
+      w = 0.0_rk
+      do b = 1, nbox
+         n = nlayer - kb(b) + 1
+         call model%get_vertical_movement(kb(b), nlayer, b, w(kb(b):nlayer, b, :))
+      end do
+   end subroutine
+
+   ! ---------------------------------------------------------------------------------------------------------------
+   ! MUSE extension points (design 5.4). The benthic model is selected at run time (box_run%benthic_model);
+   ! 'none' keeps FABM's own bottom states and never calls benthic_step.
+   subroutine benthic_step(dt, t, ok)
+      real(rk), intent(in)  :: dt, t
+      logical,  intent(out) :: ok
+      ok = .true.     ! no-op: the hook a sediment host (MUSE) fills in
+   end subroutine
+
+   integer function bottom_slot(b)
+      integer, intent(in) :: b
+      bottom_slot = kb(b)
+   end function
+
+   integer function bottom_cell_index(b)
+      integer, intent(in) :: b
+      bottom_cell_index = cell(kb(b), b)
+   end function
+
+   real(rk) function bottom_cell_thickness(b)
+      integer, intent(in) :: b
+      bottom_cell_thickness = thick(kb(b), b)
+   end function
+
+   real(rk) function bottom_cell_volume(b)
+      integer, intent(in) :: b
+      bottom_cell_volume = vol(kb(b), b)
+   end function
+
+   real(rk) function bed_area(b)
+      integer, intent(in) :: b
+      bed_area = area(b)
+   end function
+
+   integer function interior_index(name)
+      character(len=*), intent(in) :: name
+      integer :: j
+      interior_index = 0
+      do j = 1, n_int
+         if (model%interior_state_variables(j)%name == name) then
+            interior_index = j
+            return
+         end if
+      end do
+   end function
+
+   real(rk) function bottom_cell_value(b, j)
+      integer, intent(in) :: b, j
+      bottom_cell_value = cc(cell(kb(b), b), j)
+   end function
+
+   subroutine set_bottom_cell_value(b, j, v)
+      integer,  intent(in) :: b, j
+      real(rk), intent(in) :: v
+      cc(cell(kb(b), b), j) = v
+   end subroutine
+
+end module box_fabm

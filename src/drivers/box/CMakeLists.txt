@@ -1,0 +1,98 @@
+# FABM box driver (design: TB-FVCOM box-ersem/docs/design.md section 5).
+# Build (example, GENKAI ifx):
+#   cmake -S $WORK_DIR/Github/fabm/src/drivers/box -B <build dir> -DCMAKE_Fortran_COMPILER=ifx \
+#         -DFABM_INSTITUTES="ersem;bb" -DFABM_ERSEM_BASE=$WORK_DIR/Github/ersem -DCMAKE_BUILD_TYPE=Release
+#   cmake --build <build dir> -j 8
+# Sources are found through $WORK_DIR (set once per machine in the login profile); no machine paths here.
+cmake_minimum_required(VERSION 3.13)
+project(fabm_box LANGUAGES Fortran)
+
+if(NOT DEFINED ENV{WORK_DIR} OR "$ENV{WORK_DIR}" STREQUAL "")
+  message(FATAL_ERROR "WORK_DIR is unset: the sources are found under $WORK_DIR/Github (set it in the login profile)")
+endif()
+
+# GOTM: only its ODE solver template (src/util/ode_solvers_template.F90) is included; no GOTM library is linked.
+set(GOTM_BASE "$ENV{WORK_DIR}/Github/gotm/code" CACHE PATH "GOTM source (ODE solver template)")
+if(NOT EXISTS "${GOTM_BASE}/src/util/ode_solvers_template.F90")
+  message(FATAL_ERROR "GOTM_BASE=${GOTM_BASE} has no src/util/ode_solvers_template.F90")
+endif()
+
+# FABM compiled for the box host header (src/drivers/box/fabm_driver.h)
+set(FABM_FORCED_HOST box)
+add_subdirectory(${PROJECT_SOURCE_DIR}/../../.. fabm EXCLUDE_FROM_ALL)
+
+# NetCDF-Fortran: the site module's variables if set, otherwise nf-config
+if(DEFINED ENV{NETCDF_FORTRAN_INC} AND DEFINED ENV{NETCDF_FORTRAN_LIB})
+  set(NETCDF_FORTRAN_INCLUDE "$ENV{NETCDF_FORTRAN_INC}" CACHE PATH "NetCDF-Fortran include directory")
+  set(NETCDF_FORTRAN_LIBRARIES "-L$ENV{NETCDF_FORTRAN_LIB} -lnetcdff" CACHE STRING "NetCDF-Fortran link flags")
+else()
+  find_program(NF_CONFIG nf-config REQUIRED)
+  execute_process(COMMAND ${NF_CONFIG} --includedir OUTPUT_VARIABLE _nfinc OUTPUT_STRIP_TRAILING_WHITESPACE)
+  execute_process(COMMAND ${NF_CONFIG} --flibs OUTPUT_VARIABLE _nflibs OUTPUT_STRIP_TRAILING_WHITESPACE)
+  set(NETCDF_FORTRAN_INCLUDE "${_nfinc}" CACHE PATH "NetCDF-Fortran include directory")
+  set(NETCDF_FORTRAN_LIBRARIES "${_nflibs}" CACHE STRING "NetCDF-Fortran link flags")
+endif()
+message(STATUS "NetCDF-Fortran: ${NETCDF_FORTRAN_INCLUDE} | ${NETCDF_FORTRAN_LIBRARIES}")
+
+add_executable(fabm_box
+               main.F90
+               box_shared.F90
+               box_config.F90
+               box_operator.F90
+               box_bc.F90
+               box_transport.F90
+               box_fabm.F90
+               box_output.F90)
+separate_arguments(_nf_link UNIX_COMMAND "${NETCDF_FORTRAN_LIBRARIES}")
+target_link_libraries(fabm_box PRIVATE fabm ${_nf_link})
+set_property(TARGET fabm_box PROPERTY Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules)
+# Record the run-time library directories (NetCDF, HDF5, compiler runtime) in the binary: batch jobs need not
+# inherit LD_LIBRARY_PATH (PJM drops it even with -X)
+set(_rpath ${CMAKE_Fortran_IMPLICIT_LINK_DIRECTORIES})
+foreach(_lib IN LISTS _nf_link)
+  if(_lib MATCHES "^-L(.+)")
+    list(APPEND _rpath "${CMAKE_MATCH_1}")
+  endif()
+endforeach()
+find_program(NC_CONFIG nc-config)
+if(NC_CONFIG)
+  execute_process(COMMAND ${NC_CONFIG} --libdir OUTPUT_VARIABLE _nclib OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  execute_process(COMMAND ${NC_CONFIG} --libs OUTPUT_VARIABLE _nclibs OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  list(APPEND _rpath "${_nclib}")
+  separate_arguments(_nclibs UNIX_COMMAND "${_nclibs}")
+  foreach(_lib IN LISTS _nclibs)
+    if(_lib MATCHES "^-L(.+)")
+      list(APPEND _rpath "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+endif()
+# the library path of the build environment (site modules) completes the list (e.g. compiler libraries of NetCDF)
+if(DEFINED ENV{LD_LIBRARY_PATH})
+  string(REPLACE ":" ";" _ldp "$ENV{LD_LIBRARY_PATH}")
+  list(APPEND _rpath ${_ldp})
+endif()
+list(REMOVE_DUPLICATES _rpath)
+list(REMOVE_ITEM _rpath "")
+set_target_properties(fabm_box PROPERTIES BUILD_RPATH "${_rpath}" INSTALL_RPATH "${_rpath}")
+if(CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
+  # NetCDF built with the Intel compilers carries its own RUNPATH, which hides the executable's RPATH for its
+  # dependencies; loading the Intel runtime from the executable first lets the loader reuse it
+  target_link_options(fabm_box PRIVATE "-Wl,--no-as-needed" "-lirng" "-limf" "-lsvml" "-lintlc" "-Wl,--as-needed")
+endif()
+target_include_directories(fabm_box PRIVATE
+                           "${CMAKE_CURRENT_BINARY_DIR}/modules"
+                           "${GOTM_BASE}/src/util"
+                           "${PROJECT_SOURCE_DIR}"
+                           "${PROJECT_SOURCE_DIR}/../../../include"
+                           "${NETCDF_FORTRAN_INCLUDE}")
+# the Patankar schemes of the ODE template use (ncell, numc, numc) automatic arrays: keep them off the stack
+if(CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
+  set_source_files_properties(box_fabm.F90 PROPERTIES COMPILE_OPTIONS "-heap-arrays")
+elseif(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(fabm_box PRIVATE -ffree-line-length-none)
+endif()
+
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  set(CMAKE_INSTALL_PREFIX "$ENV{HOME}/local/fabm/box" CACHE PATH "Installation prefix" FORCE)
+endif()
+install(TARGETS fabm_box)

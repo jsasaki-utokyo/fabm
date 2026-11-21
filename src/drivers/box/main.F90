@@ -1,0 +1,320 @@
+! FABM box driver: FABM (e.g. ERSEM) in a network of box-layers driven by a box operator recorded from FVCOM.
+! Usage: fabm_box [config.nml]      (default box.nml)
+! Design: TB-FVCOM box-ersem/docs/design.md section 5; input contract: box-ersem/docs/box_operator_format.md.
+!
+! Per biological step dt_bio (seconds):
+!   1. transport (box_transport): sub-stepped, conservative, positivity-checked; volumes from the same flows
+!   2. sinking (FABM vertical velocities, implicit upwind, zero flux through the bed)
+!   3. FABM step (box_fabm): prepare_inputs + surface/bottom/interior sources, ODE (Euler/RK/Patankar),
+!      adaptive halving, validity checks without silent clipping
+!   4. optional benthic hook (MUSE extension point), budgets, output
+program fabm_box
+
+   use netcdf
+   use fabm, only: fabm_initialize_library
+   use fabm_driver, only: driver
+   use box_shared
+   use box_config
+   use box_operator
+   use box_bc, only: init_bc
+   use box_transport
+   use box_fabm
+   use box_output
+
+   implicit none
+
+   character(len=pathlen) :: cfg
+   real(rk) :: t, wall_tr, wall_sk, wall_bio, wall_tot
+   integer(kind=8) :: c0, c1, crate, cstart
+   integer :: nsteps, istep, nout, j, b, q, ncell_used
+   real(rk), allocatable :: tot0(:,:), tot1(:,:), m0(:), m1(:), wv(:,:,:)
+   real(rk), allocatable :: tr_change(:), sk_change(:), bio_change(:), mass_start(:), bnd_prev(:)
+   real(rk), allocatable :: br0(:), bi0(:), bo0(:), bp0(:)
+   character(len=64), allocatable :: names(:)
+   logical, allocatable :: nrd(:), npd(:)
+   logical :: ok
+   character(len=512) :: line
+
+   allocate(type_box_driver::driver)
+   call fabm_initialize_library()
+
+   cfg = 'box.nml'
+   if (command_argument_count() >= 1) call get_command_argument(1, cfg)
+   call logmsg('------------------------------------------------------------------------')
+   call logmsg('FABM box driver; configuration: '//trim(cfg))
+   call read_config(cfg)
+
+   call open_operator(operator_file, exchange_file)
+   write (line, '(a,i0,a,i0,a,i0,a,i0,a,i0,a)') 'operator: ', nbox, ' boxes, ', nlayer, ' layer slots, ', nlink, &
+      ' links (', nobc, ' open boundary), ', nriver, ' rivers'
+   call logmsg(trim(line))
+   if (len_trim(start) > 0) then
+      t_start = datetime_to_model_time(start)
+   else
+      t_start = rec_time(1)
+   end if
+   if (len_trim(stop) > 0) then
+      t_stop = datetime_to_model_time(stop)
+   else
+      t_stop = rec_time(nrec + 1)
+   end if
+   if (t_start < rec_time(1) - 1.0e-6_rk .or. t_stop > rec_time(nrec+1) + 1.0e-6_rk .or. .not. t_stop > t_start) &
+      call fatal('fabm_box', 'start/stop must lie inside the operator period and stop > start')
+   nsteps = nint((t_stop - t_start)/dt_bio)
+   if (abs(nsteps*dt_bio - (t_stop - t_start)) > 1.0e-6_rk) call fatal('fabm_box', '(stop - start) must be a multiple of dt_bio')
+   nout = nint(output_interval/dt_bio)
+   call logmsg('period: '//model_time_string(t_start)//' to '//model_time_string(t_stop))
+   write (line, '(a,f10.2,a,i0,a,i0,a,a,a,a)') 'dt_bio = ', dt_bio, ' s, steps = ', nsteps, ', ode_method = ', &
+      ode_method, ', closure = ', trim(closure), ', vertical_closure = ', trim(vertical_closure)
+   call logmsg(trim(line))
+
+   ! geometry and environment at the start
+   call read_initial_volume(t_start)
+   allocate(thick(nlayer, nbox), zdepth(nlayer, nbox), pres(nlayer, nbox), hcol(nbox))
+   call load_record(record_of_time(t_start))
+   call update_geometry()
+   ncell_used = sum(kbot)
+
+   ! FABM
+   call init_fabm(fabm_yaml, dt_bio, ode_method, adaptive_dt, min_dt_fraction, repair_state, env_names, env_values, &
+                  output_diagnostics)
+   allocate(names(n_int), nrd(n_int), npd(n_int))
+   do j = 1, n_int
+      names(j) = model%interior_state_variables(j)%name
+      nrd(j) = model%interior_state_variables(j)%no_river_dilution
+      npd(j) = model%interior_state_variables(j)%no_precipitation_dilution
+   end do
+   call init_bc(names, nrd, bc_file, obc_default, river_default, obc_names, obc_values, river_names, river_values)
+   call init_transport(n_int, npd, closure, vertical_closure, max_courant, max_substeps)
+   t_model = t_start
+   call initialize_state()
+   if (len_trim(init_file) > 0) call read_init_file(init_file)
+   call link_state_global()
+   call prepare()
+
+   allocate(tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), wv(nlayer, nbox, n_int))
+   allocate(tr_change(numc), sk_change(numc), bio_change(numc), mass_start(numc), bnd_prev(n_int))
+   allocate(br0(n_int), bi0(n_int), bo0(n_int), bp0(n_int))
+   tr_change = 0.0_rk; sk_change = 0.0_rk; bio_change = 0.0_rk
+   call state_mass(cc, mass_start)
+   call compute_totals(cc, tot0)
+
+   call init_output(output_file, output_budgets, 'box driver run: '//trim(cfg))
+   bud_total0 = sum(tot0, dim=1)
+   record_fluxes = output_budgets
+   call write_output(t_start, tot0)
+
+   ! ------------------------------------------------------------------------------------------------ time loop
+   wall_tr = 0.0_rk; wall_sk = 0.0_rk; wall_bio = 0.0_rk
+   call system_clock(cstart, crate)
+   do istep = 1, nsteps
+      t = t_start + (istep - 1)*dt_bio
+
+      ! 1. transport
+      call system_clock(c0)
+      call state_mass(cc, m0)
+      if (output_budgets) call compute_totals(cc, tot0)
+      br0 = tbud_river; bi0 = tbud_obc_in; bo0 = tbud_obc_out; bp0 = tbud_pe
+      if (transport) then
+         call transport_interval(t, dt_bio, n_int, cc(:, 1:n_int))
+      end if
+      call load_record(record_of_time(t + 0.5_rk*dt_bio))
+      call update_geometry()
+      call state_mass(cc, m1)
+      tr_change = tr_change + (m1 - m0)
+      if (output_budgets) then
+         call compute_totals(cc, tot1)
+         bud_transport = bud_transport + sum(tot1, dim=1) - sum(tot0, dim=1)
+         do q = 1, ncq
+            bud_river(q)   = bud_river(q)   + sum(w_int(q, :)*(tbud_river - br0))
+            bud_obc_in(q)  = bud_obc_in(q)  + sum(w_int(q, :)*(tbud_obc_in - bi0))
+            bud_obc_out(q) = bud_obc_out(q) + sum(w_int(q, :)*(tbud_obc_out - bo0))
+            bud_pe(q)      = bud_pe(q)      + sum(w_int(q, :)*(tbud_pe - bp0))
+         end do
+      end if
+      call system_clock(c1)
+      wall_tr = wall_tr + real(c1 - c0, rk)/crate
+
+      ! 2. sinking
+      if (sinking) then
+         call system_clock(c0)
+         m0 = m1
+         if (output_budgets) tot0 = tot1
+         t_model = t
+         call link_state_global()
+         call prepare()
+         call vertical_movement(wv)
+         call sinking_step(dt_bio, n_int, cc(:, 1:n_int), wv)
+         call state_mass(cc, m1)
+         sk_change = sk_change + (m1 - m0)
+         if (output_budgets) then
+            call compute_totals(cc, tot1)
+            bud_sinking = bud_sinking + sum(tot1, dim=1) - sum(tot0, dim=1)
+         end if
+         call system_clock(c1)
+         wall_sk = wall_sk + real(c1 - c0, rk)/crate
+      end if
+
+      ! 3. FABM
+      call system_clock(c0)
+      m0 = m1
+      if (output_budgets) tot0 = tot1
+      call bio_step(t, dt_bio)
+      call state_mass(cc, m1)
+      bio_change = bio_change + (m1 - m0)
+      if (output_budgets) then
+         call compute_totals(cc, tot1)
+         bud_bio = bud_bio + sum(tot1, dim=1) - sum(tot0, dim=1)
+         bud_surface = sflux_cq
+         bud_bottom = bflux_cq
+         bud_repair = rep_cq
+      end if
+      call system_clock(c1)
+      wall_bio = wall_bio + real(c1 - c0, rk)/crate
+
+      ! 4. benthic hook (MUSE)
+      if (benthic_model /= 'none' .and. mod(istep, benthic_interval) == 0) then
+         call benthic_step(benthic_interval*dt_bio, t + dt_bio, ok)
+         if (.not. ok) call fatal('fabm_box', 'benthic_step failed')
+      end if
+
+      if (mod(istep, nout) == 0 .or. istep == nsteps) then
+         if (.not. output_budgets) call compute_totals(cc, tot1)
+         t_model = t + dt_bio
+         call write_output(t + dt_bio, tot1)
+      end if
+      if (mod(istep, max(1, nsteps/10)) == 0) then
+         write (line, '(a,a,a,i3,a)') '  ', model_time_string(t + dt_bio), '  ', nint(100.0*istep/nsteps), ' %'
+         call logmsg(trim(line))
+      end if
+   end do
+   call system_clock(c1)
+   wall_tot = real(c1 - cstart, rk)/crate
+   call close_output()
+
+   ! ------------------------------------------------------------------------------------------------ report
+   call logmsg('------------------------------------------------------------------------')
+   call report_bio_statistics()
+   write (line, '(a,i0,a,i0,a,i0,a,i0)') 'transport: record pieces = ', n_pieces_total, ', sub-steps = ', &
+      n_substeps_total, ', largest sub-step count = ', max_substeps_used, ', positivity retries = ', n_retries_total
+   call logmsg(trim(line))
+   if (check_volume .and. nvol_checks > 0) then
+      write (line, '(a,es10.3,a,i0,a)') 'volume: max |V_driver - V_file|/V_file = ', max_volume_drift, ' over ', &
+         nvol_checks, ' record boundaries'
+      call logmsg(trim(line))
+   end if
+   call state_mass(cc, m1)
+   call logmsg('mass budget per state variable (domain; interior units*m3, bed/surface units*m2):')
+   call logmsg('  name                      start          end            transport-bnd  transport-res  sinking'// &
+               '        bio')
+   do j = 1, numc
+      if (j <= n_int) then
+         write (line, '(2x,a24,6es15.6)') names(j), mass_start(j), m1(j), &
+            tbud_river(j) + tbud_obc_in(j) - tbud_obc_out(j) + tbud_pe(j), &
+            tr_change(j) - (tbud_river(j) + tbud_obc_in(j) - tbud_obc_out(j) + tbud_pe(j)), &
+            sk_change(j), bio_change(j)
+      else
+         write (line, '(2x,a24,2es15.6,30x,2es15.6)') state_label(j), mass_start(j), m1(j), sk_change(j), bio_change(j)
+      end if
+      call logmsg(trim(line))
+   end do
+   if (output_budgets .and. ncq > 0) then
+      call logmsg('conserved quantities (domain, units*m3): start, end, boundary(river+obc_in-obc_out+pe), '// &
+                  'transport residual, sinking, bio, surface, bottom, repair')
+      call compute_totals(cc, tot1)
+      do q = 1, ncq
+         write (line, '(2x,a24,9es13.5)') cq_names(q), bud_total0(q), sum(tot1(:, q)), &
+            bud_river(q) + bud_obc_in(q) - bud_obc_out(q) + bud_pe(q), &
+            bud_transport(q) - (bud_river(q) + bud_obc_in(q) - bud_obc_out(q) + bud_pe(q)), bud_sinking(q), &
+            bud_bio(q), bud_surface(q), bud_bottom(q), bud_repair(q)
+         call logmsg(trim(line))
+      end do
+   end if
+   write (line, '(a,f10.3,a,f10.3,a,f10.3,a,f10.3,a)') 'wall clock: total ', wall_tot, ' s (transport ', wall_tr, &
+      ' s, sinking ', wall_sk, ' s, FABM ', wall_bio, ' s)'
+   call logmsg(trim(line))
+   write (line, '(a,i0,a,f12.4,a,f12.4,a)') 'cost per cell-step (', ncell_used, ' cells): FABM ', &
+      1.0e6_rk*wall_bio/(real(nsteps, rk)*ncell_used), ' us, total ', 1.0e6_rk*wall_tot/(real(nsteps, rk)*ncell_used), ' us'
+   call logmsg(trim(line))
+   call close_operator()
+   call logmsg('fabm_box: done')
+
+contains
+
+   subroutine update_geometry()
+      integer :: b, k
+      real(rk) :: z, p, r
+      do b = 1, nbox
+         thick(:, b) = vol(:, b)/area(b)
+         z = 0.0_rk
+         p = 0.0_rk
+         do k = nlayer, kb(b), -1
+            r = rho(k, b)
+            if (r < 500.0_rk) r = 1000.0_rk + r     ! sigma-type density anomaly
+            zdepth(k, b) = z + 0.5_rk*thick(k, b)
+            pres(k, b) = p + 0.5_rk*r*9.81_rk*thick(k, b)*1.0e-4_rk
+            z = z + thick(k, b)
+            p = p + r*9.81_rk*thick(k, b)*1.0e-4_rk
+         end do
+         do k = 1, kb(b) - 1
+            thick(k, b) = 1.0_rk
+            zdepth(k, b) = z
+            pres(k, b) = p
+         end do
+         hcol(b) = z
+      end do
+   end subroutine
+
+   character(len=64) function state_label(j)
+      integer, intent(in) :: j
+      if (j <= n_int + n_bt) then
+         state_label = model%bottom_state_variables(j - n_int)%name
+      else
+         state_label = model%surface_state_variables(j - n_int - n_bt)%name
+      end if
+   end function
+
+   subroutine read_init_file(path)
+      ! initial state by FABM variable name: interior (box, layer) [CDL order, layer 1 = surface], bed/surface (box)
+      character(len=*), intent(in) :: path
+      integer :: ncid, iv, ios, j, b, l
+      real(rk) :: a2(nlayer, nbox), a1(nbox)
+      call nccheck(nf90_open(path, nf90_nowrite, ncid), 'open '//trim(path))
+      do j = 1, numc
+         if (j <= n_int) then
+            ios = nf90_inq_varid(ncid, trim(names(j)), iv)
+            if (ios /= nf90_noerr) cycle
+            call nccheck(nf90_get_var(ncid, iv, a2), 'init '//trim(names(j)))
+            do b = 1, nbox
+               do l = 1, kbot(b)
+                  cc(cell(nlayer + 1 - l, b), j) = a2(l, b)
+               end do
+            end do
+         else
+            ios = nf90_inq_varid(ncid, trim(state_label(j)), iv)
+            if (ios /= nf90_noerr) cycle
+            call nccheck(nf90_get_var(ncid, iv, a1), 'init '//trim(state_label(j)))
+            do b = 1, nbox
+               if (j <= n_int + n_bt) then
+                  cc(cell(kb(b), b), j) = a1(b)
+               else
+                  cc(cell(nlayer, b), j) = a1(b)
+               end if
+            end do
+         end if
+         if (j <= n_int) then
+            call logmsg('  initial state from '//trim(path)//': '//trim(names(j)))
+         else
+            call logmsg('  initial state from '//trim(path)//': '//trim(state_label(j)))
+         end if
+      end do
+      call nccheck(nf90_close(ncid), 'close '//trim(path))
+   end subroutine
+
+   subroutine nccheck(status, where)
+      integer,          intent(in) :: status
+      character(len=*), intent(in) :: where
+      if (status /= nf90_noerr) call fatal('fabm_box', trim(where)//': '//trim(nf90_strerror(status)))
+   end subroutine
+
+end program fabm_box
