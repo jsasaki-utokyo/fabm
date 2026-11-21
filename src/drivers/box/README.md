@@ -92,7 +92,8 @@ fabm_box box.nml
  env_names = 'mole_fraction_of_carbon_dioxide_in_air', env_values = 410.
 /
 &box_output
- output_file = 'box_out.nc', output_interval = 3600., output_diagnostics = 'all', output_budgets = .true.
+ output_file = 'box_out.nc', output_interval = 3600., output_diagnostics = 'all', output_budgets = .true.,
+ output_sync_every = 1
 /
 ```
 
@@ -131,3 +132,10 @@ from water that holds none unless `h_supply` > 0; with `iswTemp: 2` the polynomi
 
 Practical setting: with `repair_state` the halving floor `min_dt_fraction` should be coarse (e.g. 1/16);
 a floor of 1e-4 made every persistent zero-state sink descend 13 levels per occurrence.
+
+I/O cost (box-ersem Milestone 5, 2026-11-22): boxtool writes the operator deflated in chunks of ~4400 records,
+and with NetCDF's default 1 MB chunk cache every record read decompressed whole chunks again (~0.3 s per
+record: 95 % of a year run, and most of the "transport" time of the 30-day ERSEM run). The operator and
+exchange files are now opened with a 256 MB chunk cache per variable: a 10-day transport-only run on the
+2020 25 h operator went from 66.5 s to 2.0 s with bit-identical output. `&box_output output_sync_every = N`
+syncs the output file every N outputs (default 1, as before; 0 = only at the end): 2.0 s → 0.8 s more.

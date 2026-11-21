@@ -49,6 +49,9 @@ module box_config
    real(rk) :: output_interval = 3600.0_rk       ! s, multiple of dt_bio
    character(len=128) :: output_diagnostics(maxlist) = ''   ! names, or 'all'
    logical :: output_budgets = .true.
+   ! jsasaki 2026-11-22: box-ersem M5 profile: nf90_sync every output dominated hourly year runs; sync every N
+   ! outputs (1 = every output, the previous behaviour; 0 = only when the file is closed)
+   integer :: output_sync_every = 1
 
    real(rk) :: t_start = 0.0_rk, t_stop = 0.0_rk   ! model time (s since reference)
 
@@ -63,7 +66,8 @@ contains
                          init_file, transport, sinking, benthic_model, benthic_interval, check_volume
       namelist /box_bc/ obc_default, river_default, obc_names, obc_values, river_names, river_values
       namelist /box_env/ env_names, env_values
-      namelist /box_output/ output_file, output_interval, output_diagnostics, output_budgets
+      ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
+      namelist /box_output/ output_file, output_interval, output_diagnostics, output_budgets, output_sync_every
 
       inquire (file=path, exist=exists)
       if (.not. exists) call fatal('read_config', 'configuration file '//trim(path)//' not found')
@@ -92,6 +96,8 @@ contains
          '3 (RK4); the Patankar schemes 4-11 are refused because the FABM models used provide no P/D matrices')
       if (benthic_model /= 'none') call fatal('read_config', 'benthic_model: only "none" is implemented (MUSE hook)')
       if (benthic_interval < 1) call fatal('read_config', 'benthic_interval must be >= 1')
+      ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
+      if (output_sync_every < 0) call fatal('read_config', 'output_sync_every must be >= 0')
       if (output_interval < dt_bio) call fatal('read_config', 'output_interval must be >= dt_bio')
       if (abs(output_interval/dt_bio - nint(output_interval/dt_bio)) > 1.0e-9_rk) &
          call fatal('read_config', 'output_interval must be a multiple of dt_bio')

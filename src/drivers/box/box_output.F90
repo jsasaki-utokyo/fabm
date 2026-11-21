@@ -38,6 +38,7 @@ module box_output
 
    real(rk), parameter :: fill = -1.0e30_rk
    integer :: ncid = -1, irec = 0
+   integer, public :: sync_every = 1   ! jsasaki 2026-11-22: box-ersem M5: nf90_sync every N outputs (0: at close)
    integer :: d_time, d_box, d_layer
    integer :: v_time, v_vol, v_temp, v_salt, v_thick
    integer, allocatable :: v_state(:), v_diag_int(:), v_diag_hz(:)
@@ -224,7 +225,10 @@ contains
             end do
          end do
       end if
-      call check(nf90_sync(ncid), 'sync')
+      ! jsasaki 2026-11-22: box-ersem M5: sync every sync_every outputs (the close flushes the rest)
+      if (sync_every > 0) then
+         if (mod(irec, sync_every) == 0) call check(nf90_sync(ncid), 'sync')
+      end if
    end subroutine write_output
 
    subroutine close_output()

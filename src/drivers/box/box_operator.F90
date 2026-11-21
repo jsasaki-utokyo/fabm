@@ -21,6 +21,8 @@ module box_operator
    real(rk) :: max_volume_drift = 0.0_rk
    integer  :: nvol_checks = 0
    integer  :: last_checked = -1   ! jsasaki 2026-11-22: review r1 #1
+   ! jsasaki 2026-11-22: box-ersem M5: HDF5 chunk cache per variable (bytes) for the operator and exchange files
+   integer, parameter :: op_cache_bytes = 256*1024*1024
 
 contains
 
@@ -55,7 +57,10 @@ contains
       integer :: strdim, iv, xtype
       real(rk) :: dt
 
-      call check(nf90_open(path, nf90_nowrite, ncid), 'open '//trim(path))
+      ! jsasaki 2026-11-22: box-ersem M5 profile: boxtool writes deflated chunks of ~4400 records; with the default
+      ! 1 MB chunk cache every record read decompressed whole chunks again (~0.3 s per record, 95 % of a year run)
+      call check(nf90_open(path, nf90_nowrite, ncid, cache_size=op_cache_bytes, cache_nelems=1009, &
+                 cache_preemption=0.75), 'open '//trim(path))
       nbox   = dimlen(ncid, 'box')
       nlayer = dimlen(ncid, 'layer')
       nlink  = dimlen(ncid, 'link')
@@ -183,7 +188,9 @@ contains
 
       ! optional paired exchange conductances
       if (len_trim(exchange_path) > 0) then
-         call check(nf90_open(exchange_path, nf90_nowrite, ncid_x), 'open '//trim(exchange_path))
+         ! jsasaki 2026-11-22: box-ersem M5: chunk cache as for the operator
+         call check(nf90_open(exchange_path, nf90_nowrite, ncid_x, cache_size=op_cache_bytes, cache_nelems=1009, &
+                    cache_preemption=0.75), 'open '//trim(exchange_path))
          if (dimlen(ncid_x, 'link') /= nlink) call fatal('open_operator', 'exchange file: link dimension differs')
          id_hx = varid(ncid_x, 'h_exch')
          call check(nf90_inquire_variable(ncid_x, id_hx, ndims=nd), 'h_exch')

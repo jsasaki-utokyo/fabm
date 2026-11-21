@@ -110,6 +110,7 @@ program fabm_box
    call compute_totals(cc, tot0)
 
    call init_output(output_file, output_budgets, 'box driver run: '//trim(cfg))
+   sync_every = output_sync_every   ! jsasaki 2026-11-22: box-ersem M5: output sync interval
    bud_total0 = sum(tot0, dim=1)
    record_fluxes = output_budgets
    call refresh_outputs(t_start)
