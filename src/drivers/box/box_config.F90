@@ -54,6 +54,10 @@ module box_config
    ! jsasaki 2026-11-22: box-ersem M5 profile: nf90_sync every output dominated hourly year runs; sync every N
    ! outputs (1 = every output, the previous behaviour; 0 = only when the file is closed)
    integer :: output_sync_every = 1
+   ! jsasaki 2026-11-22: box-ersem PFT niche tests (docs/phytoplankton_types.md 11.2): per-box budget CSV of the listed
+   ! interior states (default none = off): column inventory and the exclusive per-step increments, per output interval
+   character(len=128) :: budget_states(maxlist) = ''
+   character(len=pathlen) :: budget_file = 'box_budget.csv'
 
    real(rk) :: t_start = 0.0_rk, t_stop = 0.0_rk   ! model time (s since reference)
 
@@ -70,7 +74,9 @@ contains
       namelist /box_bc/ obc_default, river_default, obc_names, obc_values, river_names, river_values
       namelist /box_env/ env_names, env_values
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
-      namelist /box_output/ output_file, output_interval, output_diagnostics, output_budgets, output_sync_every
+      ! jsasaki 2026-11-22: box-ersem PFT niche tests: budget_states, budget_file
+      namelist /box_output/ output_file, output_interval, output_diagnostics, output_budgets, output_sync_every, &
+                            budget_states, budget_file
 
       inquire (file=path, exist=exists)
       if (.not. exists) call fatal('read_config', 'configuration file '//trim(path)//' not found')

@@ -37,6 +37,13 @@ program fabm_box
    real(rk), allocatable :: br0(:,:), bi0(:,:), bo0(:,:), bp0(:,:), bv0(:,:), bx0(:,:)   ! jsasaki 2026-11-22: review r2 #4: bx0
    real(rk) :: tend, tp1, dtp, bnd
    integer :: ir
+   !---> jsasaki 2026-11-22: box-ersem PFT niche tests: per-box budget CSV of the states in budget_states
+   ! (column inventory per box and exclusive increments: transport total and its booked parts, sinking, FABM, hook)
+   integer, parameter :: nbt_terms = 10
+   integer :: nbs, ubud, k
+   integer, allocatable :: ibs(:)
+   real(rk), allocatable :: mb0(:,:), mb1(:,:), bacc(:,:,:), vdt(:)
+   !<--- jsasaki 2026-11-22
    character(len=64), allocatable :: names(:)
    logical, allocatable :: nrd(:), npd(:)
    logical :: ok
@@ -134,6 +141,7 @@ program fabm_box
    record_fluxes = output_budgets
    call refresh_outputs(t_start)
    call write_output(t_start, tot0)
+   call budget_init()   ! jsasaki 2026-11-22: box-ersem PFT niche tests: per-box budget CSV (off when no state listed)
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box: the bed columns start from the initial bottom water
    if (benthic_model == 'muse') call muse_init(benthic_config, t_start, benthic_interval*dt_bio)
@@ -158,6 +166,7 @@ program fabm_box
          call compute_totals(cc, tot0)
          br0 = tbud_river; bi0 = tbud_obc_in; bo0 = tbud_obc_out; bp0 = tbud_pe; bv0 = tbud_vc
          bx0 = tbud_ex   ! jsasaki 2026-11-22: review r2 #4
+         if (nbs > 0) call budget_mass(mb0)   ! jsasaki 2026-11-22: PFT niche budget
          if (transport) call transport_interval(t, dtp, n_int, cc(:, 1:n_int))
          if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after transport')
          call load_record(ir)
@@ -177,6 +186,7 @@ program fabm_box
                bud(b, q, it_exchange) = bud(b, q, it_exchange) + sum(w_int(q, :)*(tbud_ex(b, :) - bx0(b, :)))
             end do
          end do
+         if (nbs > 0) call budget_transport(dtp)   ! jsasaki 2026-11-22: PFT niche budget
          call system_clock(c1)
          wall_tr = wall_tr + real(c1 - c0, rk)/crate
 
@@ -189,7 +199,9 @@ program fabm_box
             call link_state_global()
             call prepare()
             call vertical_movement(wv)
+            if (nbs > 0) call budget_mass(mb0)   ! jsasaki 2026-11-22: PFT niche budget
             call sinking_step(dtp, n_int, cc(:, 1:n_int), wv)
+            if (nbs > 0) call budget_add(8)   ! jsasaki 2026-11-22: PFT niche budget (sinking)
             if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after sinking')
             call state_mass(cc, m1)
             sk_change = sk_change + (m1 - m0)
@@ -203,7 +215,9 @@ program fabm_box
          call system_clock(c0)
          m0 = m1
          tot0 = tot1
+         if (nbs > 0) call budget_mass(mb0)   ! jsasaki 2026-11-22: PFT niche budget
          call bio_step(t, dtp)
+         if (nbs > 0) call budget_add(9)   ! jsasaki 2026-11-22: PFT niche budget (FABM step)
          call state_mass(cc, m1)
          bio_change = bio_change + (m1 - m0)
          call compute_totals(cc, tot1)
@@ -218,6 +232,7 @@ program fabm_box
 
       ! 4. benthic hook (MUSE)
       ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed step (from the previous bed step to tend; also at the last step)
+      if (nbs > 0) call budget_mass(mb0)   ! jsasaki 2026-11-22: PFT niche budget
       if (benthic_model == 'muse' .and. (mod(istep, benthic_interval) == 0 .or. istep == nsteps)) then
 #ifdef BOX_MUSE
          call muse_step(tend)
@@ -226,6 +241,7 @@ program fabm_box
          call benthic_step(benthic_interval*dt_bio, tend, ok)
          if (.not. ok) call fatal('fabm_box', 'benthic_step failed')
       end if
+      if (nbs > 0) call budget_add(10)   ! jsasaki 2026-11-22: PFT niche budget (benthic hook)
 
       if (mod(istep, nout) == 0 .or. istep == nsteps) then
          call compute_totals(cc, tot1)
@@ -235,6 +251,7 @@ program fabm_box
          call update_geometry()
          call refresh_outputs(tend)
          call write_output(tend, tot1)
+         if (nbs > 0) call budget_write(tend)   ! jsasaki 2026-11-22: PFT niche budget
 #ifdef BOX_MUSE
          ! jsasaki 2026-11-22: muse-ersem-box: the bed columns write their flux records (MUSE flux.csv per box)
          if (benthic_model == 'muse') call muse_output(tend)
@@ -249,6 +266,7 @@ program fabm_box
    call system_clock(c1)
    wall_tot = real(c1 - cstart, rk)/crate
    call close_output()
+   if (nbs > 0) close (ubud)   ! jsasaki 2026-11-22: PFT niche budget
 
    ! ------------------------------------------------------------------------------------------------ report
    call logmsg('------------------------------------------------------------------------')
@@ -348,6 +366,105 @@ program fabm_box
    call logmsg('fabm_box: done')
 
 contains
+
+   !---> jsasaki 2026-11-22: box-ersem PFT niche tests (TB-FVCOM box-ersem/docs/phytoplankton_types.md 11.2): per-box
+   ! budget CSV of the interior states listed in budget_states. Per output interval and box: the column inventory at
+   ! the output time (state units * m3) and the increments accumulated since the previous row, each from the step
+   ! that books it: 1 transport (inventory change over the transport step, after the geometry update), its booked
+   ! parts 2 exchange (internal links), 3 river, 4 obc_in, 5 obc_out (signed, < 0), 6 pe, 7 vcorr; 8 sinking; 9 FABM
+   ! (bio_step: interior sources, bottom and surface exchange, any repair); 10 benthic hook; and vdt = the integral
+   ! of the post-transport column volume over time (m3 s). Closure: inventory(row) - inventory(previous row) =
+   ! transport + sinking + fabm + hook; transport = exchange + river + obc_in + obc_out + pe + vcorr (up to the
+   ! transport scheme's own residual, reported by the driver).
+   subroutine budget_init()
+      integer :: i, jj
+      nbs = count(len_trim(budget_states) > 0)
+      if (nbs == 0) return
+      allocate(ibs(nbs), mb0(nbox, numc), mb1(nbox, numc), bacc(nbox, nbs, nbt_terms), vdt(nbox))
+      do i = 1, nbs
+         ibs(i) = 0
+         do jj = 1, n_int
+            if (trim(names(jj)) == trim(budget_states(i))) ibs(i) = jj
+         end do
+         if (ibs(i) == 0) call fatal('budget_init', 'budget_states: not an interior state: '//trim(budget_states(i)))
+      end do
+      bacc = 0.0_rk
+      vdt = 0.0_rk
+      open (newunit=ubud, file=budget_file, status='replace', action='write')
+      write (ubud, '(a)') 'time_s,time,box_index,state,inventory,transport,exchange,river,obc_in,obc_out,pe,vcorr,'// &
+         'sinking,fabm,hook,vdt'
+      call budget_write(t_start)
+   end subroutine budget_init
+
+   subroutine budget_transport(dtp_)
+      real(rk), intent(in) :: dtp_
+      integer :: i, bb
+      call budget_mass(mb1)
+      do i = 1, nbs
+         do bb = 1, nbox
+            bacc(bb, i, 1) = bacc(bb, i, 1) + (mb1(bb, ibs(i)) - mb0(bb, ibs(i)))
+            bacc(bb, i, 2) = bacc(bb, i, 2) + (tbud_ex(bb, ibs(i)) - bx0(bb, ibs(i)))
+            bacc(bb, i, 3) = bacc(bb, i, 3) + (tbud_river(bb, ibs(i)) - br0(bb, ibs(i)))
+            bacc(bb, i, 4) = bacc(bb, i, 4) + (tbud_obc_in(bb, ibs(i)) - bi0(bb, ibs(i)))
+            bacc(bb, i, 5) = bacc(bb, i, 5) - (tbud_obc_out(bb, ibs(i)) - bo0(bb, ibs(i)))   ! signed: loss < 0
+            bacc(bb, i, 6) = bacc(bb, i, 6) + (tbud_pe(bb, ibs(i)) - bp0(bb, ibs(i)))
+            bacc(bb, i, 7) = bacc(bb, i, 7) + (tbud_vc(bb, ibs(i)) - bv0(bb, ibs(i)))
+         end do
+      end do
+      do bb = 1, nbox
+         vdt(bb) = vdt(bb) + sum(vol(kb(bb):nlayer, bb))*dtp_
+      end do
+   end subroutine budget_transport
+
+   subroutine budget_add(iterm)
+      integer, intent(in) :: iterm
+      integer :: i
+      call budget_mass(mb1)
+      do i = 1, nbs
+         bacc(:, i, iterm) = bacc(:, i, iterm) + (mb1(:, ibs(i)) - mb0(:, ibs(i)))
+      end do
+   end subroutine budget_add
+
+   subroutine budget_write(tw)
+      real(rk), intent(in) :: tw
+      integer :: i, bb, it
+      character(len=2048) :: row
+      character(len=32) :: num
+      call budget_mass(mb1)
+      do bb = 1, nbox
+         do i = 1, nbs
+            write (num, '(f0.1)') tw
+            row = trim(num)//','//trim(model_time_string(tw))
+            write (num, '(i0)') bb
+            row = trim(row)//','//trim(num)//','//trim(names(ibs(i)))
+            write (num, '(es24.16e3)') mb1(bb, ibs(i))
+            row = trim(row)//','//trim(adjustl(num))
+            do it = 1, nbt_terms
+               write (num, '(es24.16e3)') bacc(bb, i, it)
+               row = trim(row)//','//trim(adjustl(num))
+            end do
+            write (num, '(es24.16e3)') vdt(bb)
+            row = trim(row)//','//trim(adjustl(num))
+            write (ubud, '(a)') trim(row)
+         end do
+      end do
+      flush (ubud)
+      bacc = 0.0_rk
+      vdt = 0.0_rk
+   end subroutine budget_write
+
+   subroutine budget_mass(m)
+      ! column inventory of the listed interior states per box (state units * m3; the slots kb(b):nlayer of box b, as
+      ! box_fabm's state_mass_box), with the current volumes
+      real(rk), intent(out) :: m(:,:)
+      integer :: i, bb
+      do i = 1, nbs
+         do bb = 1, nbox
+            m(bb, ibs(i)) = sum(vol(kb(bb):nlayer, bb)*cc(cell(kb(bb), bb):cell(nlayer, bb), ibs(i)))
+         end do
+      end do
+   end subroutine budget_mass
+   !<--- jsasaki 2026-11-22
 
    subroutine update_geometry()
       integer :: b, k
