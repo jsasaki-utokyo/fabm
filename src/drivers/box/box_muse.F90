@@ -1,0 +1,516 @@
+! Box driver for FABM: the MUSE bed on the benthic hook (muse-ersem-box; TB-FVCOM box-ersem/docs/muse_ersem_box.md).
+! Rank 0 runs the box driver; rank b (1..nbox) holds the MUSE column under box b (box_muse_server). Per bed step rank 0
+! sends each box's bottom-cell water (mapped species), temperature, salinity, bed PAR, the cell height and the
+! deposition harvested from the receivers (which are emptied); it writes MUSE's water back and reconciles, per box and
+! step, (1) the change of every mapped host variable against MUSE's exchange ledger and (2) every mapped conserved
+! quantity: host total (water + receivers) + bed inventory (incl. the N2 removed) must not change.
+module box_muse
+
+   use mpi
+   use netcdf
+   use box_shared
+   use box_fabm
+   use box_muse_cfg
+   use box_muse_server, only: muse_server_run
+
+   implicit none
+
+   private
+   public muse_mpi_start, muse_init, muse_step, muse_output, muse_finish, muse_report, muse_extra_diagnostics, &
+          muse_mpi_end
+
+   integer :: comm = MPI_COMM_WORLD, myrank = 0, nproc = 1
+   integer :: iwx(maxm) = 0, idx(maxm) = 0, idl(maxm) = 0, jdep(maxm) = 0, idpar = 0, iq(maxq) = 0, edep(maxm) = 0
+   logical :: is_diag(maxm) = .false.
+   real(rk) :: t_last = 0.0_rk, t0_run = 0.0_rk
+   real(rk), allocatable :: bed_inv(:,:), bed_inv0(:,:), bed_exp(:,:), wacc(:,:), feox(:,:)   ! per box
+   real(rk), allocatable :: bud_bed(:,:)        ! (nbox, ncq) change of the host totals in bed steps
+   real(rk), allocatable :: bed_prev(:,:)       ! (7, nbox) bed totals after the previous bed step
+   real(rk), allocatable :: mass_bed(:)         ! (numc) change of the host state masses in bed steps
+   real(rk) :: max_res_map = 0.0_rk, max_res_cq = 0.0_rk
+   integer(kind=8) :: n_bed_steps = 0
+   integer :: nsplit_max = 0
+   integer :: ires(maxm) = 0
+   real(rk) :: res_sum(maxm) = 0.0_rk           ! resuspended, domain (mmol)
+   character(len=512) :: line
+
+contains
+
+   subroutine muse_mpi_start(cfg)
+      ! MPI start; ranks >= 1 serve their bed column and stop here
+      character(len=*), intent(in) :: cfg
+      integer :: ierr
+      character(len=pathlen) :: bcfg
+      call MPI_Init(ierr)
+      call MPI_Comm_rank(comm, myrank, ierr)
+      call MPI_Comm_size(comm, nproc, ierr)
+      if (myrank == 0) return
+      call read_benthic_config(cfg, bcfg)
+      call muse_server_run(comm, myrank, bcfg)
+      call MPI_Finalize(ierr)
+      stop
+   end subroutine
+
+   subroutine read_benthic_config(cfg, path)
+      ! benthic_config of &box_run (the bed ranks need only this key)
+      character(len=*), intent(in)  :: cfg
+      character(len=*), intent(out) :: path
+      character(len=2048) :: ln
+      integer :: u, ios, i, j
+      path = ''
+      open (newunit=u, file=trim(cfg), status='old', action='read', iostat=ios)
+      if (ios /= 0) call fatal('box_muse', 'cannot open '//trim(cfg))
+      do
+         read (u, '(a)', iostat=ios) ln
+         if (ios /= 0) exit
+         i = index(ln, 'benthic_config')
+         if (i == 0) cycle
+         if (index(adjustl(ln), '!') == 1) cycle
+         j = index(ln(i:), '=')
+         ln = adjustl(ln(i + j:))
+         i = scan(ln, '''"')
+         if (i == 0) cycle
+         j = scan(ln(i + 1:), '''"')
+         path = ln(i + 1:i + j - 1)
+         exit
+      end do
+      close (u)
+      if (len_trim(path) == 0) call fatal('box_muse', 'benthic_config not found in '//trim(cfg))
+   end subroutine
+
+   subroutine muse_extra_diagnostics(path, names)
+      ! the host diagnostics the bed reads (bed PAR, diagnostic mapped water) must be computed: add them to the list
+      character(len=*), intent(in)    :: path
+      character(len=*), intent(inout) :: names(:)
+      logical :: ok
+      character(len=512) :: msg
+      integer :: m
+      call read_muse_cfg(path, ok, msg)
+      if (.not. ok) call fatal('box_muse', trim(msg))
+      if (any(names == 'all')) return
+      if (len_trim(par_diag) > 0) call add(par_diag)
+      do m = 1, nmap
+         call add(map_water(m))     ! a state name is ignored by the diagnostic selection
+      end do
+   contains
+      subroutine add(nm)
+         character(len=*), intent(in) :: nm
+         integer :: i
+         if (any(names == nm)) return
+         do i = 1, size(names)
+            if (len_trim(names(i)) == 0) then
+               names(i) = nm
+               return
+            end if
+         end do
+         call fatal('box_muse', 'output_diagnostics list full')
+      end subroutine
+   end subroutine
+
+   subroutine muse_init(path, t, dt_bed)
+      character(len=*), intent(in) :: path
+      real(rk),         intent(in) :: t, dt_bed
+      logical :: ok
+      character(len=512) :: msg
+      integer :: m, j, b, q, ierr, st(MPI_STATUS_SIZE), hdr(2)
+      real(rk), allocatable :: v(:), oi(:,:)
+      real(rk) :: inv(7)
+      character(len=64) :: suf
+
+      call read_muse_cfg(path, ok, msg)
+      if (.not. ok) call fatal('box_muse', trim(msg))
+      if (nproc /= nbox + 1) then
+         write (msg, '(a,i0,a,i0)') 'benthic_model = muse needs nbox + 1 = ', nbox + 1, ' MPI ranks; running: ', nproc
+         call fatal('box_muse', trim(msg))
+      end if
+      ! host variables of the mapped species: interior state, or interior diagnostic + the state receiving the change
+      do m = 1, nmap
+         iwx(m) = interior_index(map_water(m))
+         is_diag(m) = iwx(m) == 0
+         if (is_diag(m)) then
+            idx(m) = diag_index(map_water(m))
+            if (idx(m) == 0) call fatal('box_muse', 'no host state or diagnostic '//trim(map_water(m)))
+            if (len_trim(map_delta(m)) == 0) call fatal('box_muse', trim(map_water(m))//' is a diagnostic: '// &
+                                                         'map_delta must name the state that receives the change')
+            idl(m) = interior_index(map_delta(m))
+            if (idl(m) == 0) call fatal('box_muse', 'map_delta: no host state '//trim(map_delta(m)))
+         else
+            idl(m) = iwx(m)
+            if (len_trim(map_delta(m)) > 0) call fatal('box_muse', 'map_delta is only for diagnostics: '// &
+                                                       trim(map_water(m)))
+         end if
+      end do
+      do m = 1, ndep
+         jdep(m) = 0
+         do j = 1, n_bt
+            if (model%bottom_state_variables(j)%name == dep_pool(m)) jdep(m) = j
+         end do
+         if (jdep(m) == 0) call fatal('box_muse', 'deposition pool '//trim(dep_pool(m))//' is not a host bottom state')
+         suf = dep_pool(m)(index(dep_pool(m), '_', back=.true.) + 1:)
+         select case (trim(suf))
+         case ('c'); edep(m) = 1
+         case ('n'); edep(m) = 2
+         case ('p'); edep(m) = 3
+         case ('s'); edep(m) = 4
+         case default; call fatal('box_muse', 'deposition pool '//trim(dep_pool(m))//' is not a c, n, p or s constituent')
+         end select
+      end do
+      do m = 1, nres
+         ires(m) = interior_index(res_water(m))
+         if (ires(m) == 0) call fatal('box_muse', 'resuspension target '//trim(res_water(m))//' is not a host state')
+      end do
+      idpar = 0
+      if (len_trim(par_diag) > 0) then
+         idpar = diag_index(par_diag)
+         if (idpar == 0) call fatal('box_muse', 'no host diagnostic '//trim(par_diag))
+      end if
+      do q = 1, ncqm
+         iq(q) = 0
+         do j = 1, ncq
+            if (cq_names(j) == cq_name(q)) iq(q) = j
+         end do
+         if (iq(q) == 0) call fatal('box_muse', 'no conserved quantity '//trim(cq_name(q)))
+      end do
+
+      ! per-box initial bed from ERSEM's benthic state (or the namelist values)
+      allocate(oi(noi, nbox))
+      oi = -1.0_rk
+      if (len_trim(bed_init_file) > 0 .and. len_trim(state_in) == 0) call read_bed_init(bed_init_file, oi)
+
+      allocate(bed_inv(7, nbox), bed_inv0(7, nbox), bed_exp(4, nbox), wacc(nmap, nbox), feox(2, nbox))
+      allocate(bud_bed(nbox, ncq), mass_bed(numc))
+      bed_exp = 0.0_rk; wacc = 0.0_rk; feox = 0.0_rk; bud_bed = 0.0_rk; mass_bed = 0.0_rk
+      allocate(v(len_init()))
+      do b = 1, nbox
+         hdr = [b, merge(1, 0, len_trim(state_in) > 0)]
+         v(1) = vol(kb(b), b)/area(b)
+         v(2) = temp(kb(b), b)
+         v(3) = salt(kb(b), b)
+         v(4) = bed_par(b)
+         v(5) = dt_bed
+         do m = 1, nmap
+            v(5 + m) = host_value(m, b)*map_scale(m)
+         end do
+         v(5 + nmap + 1:5 + nmap + noi) = oi(:, b)
+         call MPI_Send(hdr, 2, MPI_INTEGER, b, tag_init, comm, ierr)
+         call MPI_Send(v, len_init(), MPI_DOUBLE_PRECISION, b, tag_init, comm, ierr)
+      end do
+      do b = 1, nbox
+         call MPI_Recv(inv, 7, MPI_DOUBLE_PRECISION, b, tag_reply, comm, st, ierr)
+         bed_inv(:, b) = inv
+      end do
+      bed_inv0 = bed_inv
+      allocate(bed_prev(7, nbox))
+      bed_prev = bed_cur_all()
+      t_last = t
+      t0_run = t
+      call logmsg('MUSE bed: one column per box on MPI ranks 1..nbox; configuration '//trim(path))
+      do m = 1, nmap
+         if (is_diag(m)) then
+            write (line, '(4a,es13.6,2a)') '  map ', trim(map_species(m)), ' <-> ', trim(map_water(m)), map_scale(m), &
+               '  increment to ', trim(map_delta(m))
+         else
+            write (line, '(4a,es13.6)') '  map ', trim(map_species(m)), ' <-> ', trim(map_water(m)), map_scale(m)
+         end if
+         call logmsg(trim(line))
+      end do
+      do m = 1, ndep
+         write (line, '(3a,es13.6,a,3(1x,a8,f6.3))') '  deposition ', trim(dep_pool(m)), ' x', dep_scale(m), ' ->', &
+            (dep_species(j, m), dep_fraction(j, m), j = 1, maxt)
+         call logmsg(trim(line))
+      end do
+      write (line, '(a,7es12.4)') '  bed inventories at the start, domain (mmol): C N P Si S Fe Ca', &
+         (sum(bed_inv(j, :)*area), j = 1, 7)
+      call logmsg(trim(line))
+   end subroutine
+
+   subroutine read_bed_init(path, oi)
+      ! ERSEM benthic states (box) -> MUSE initial values: mg C -> mmol C; Q7 to MUSE's om_init route
+      character(len=*), intent(in)    :: path
+      real(rk),         intent(inout) :: oi(noi, nbox)
+      integer :: ncid, i
+      real(rk) :: a(nbox)
+      real(rk), parameter :: cm = 1.0_rk/12.011_rk
+      call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
+      do i = 1, noi
+         select case (trim(oi_name(i)))
+         case ('q6_c');     if (get('Q6_c')) oi(i, :) = a*cm
+         case ('q6_n');     if (get('Q6_n')) oi(i, :) = a
+         case ('q6_p');     if (get('Q6_p')) oi(i, :) = a
+         case ('q6_s');     if (get('Q6_s')) oi(i, :) = a
+         case ('q6_pen');   if (get('Q6_pen_depth_c')) oi(i, :) = a
+         case ('q6_n_pen'); if (get('Q6_pen_depth_n')) oi(i, :) = a
+         case ('q6_p_pen'); if (get('Q6_pen_depth_p')) oi(i, :) = a
+         case ('q6_s_pen'); if (get('Q6_pen_depth_s')) oi(i, :) = a
+         case ('q7_c');     if (get('Q7_c')) oi(i, :) = a*cm
+         case ('q7_n');     if (get('Q7_n')) oi(i, :) = a
+         case ('q7_p');     if (get('Q7_p')) oi(i, :) = a
+         case ('q7_pen');   if (get('Q7_pen_depth_c')) oi(i, :) = a
+         case ('q7_n_pen'); if (get('Q7_pen_depth_n')) oi(i, :) = a
+         case ('q7_p_pen'); if (get('Q7_pen_depth_p')) oi(i, :) = a
+         case ('q1_c');     if (get('Q1_c')) oi(i, :) = a*cm
+         case ('q1_n');     if (get('Q1_n')) oi(i, :) = a
+         case ('q1_p');     if (get('Q1_p')) oi(i, :) = a
+         case ('bl2_c');    if (get('bL2_c')) oi(i, :) = a*cm
+         case ('si_inv');   if (get('K5_s')) oi(i, :) = a
+         case ('y2_c');     if (get('Y2_c')) oi(i, :) = a*cm
+         case ('y4_c');     if (get('Y4_c')) oi(i, :) = a*cm
+         end select
+      end do
+      call nc(nf90_close(ncid), 'close '//trim(path))
+      call logmsg('MUSE bed: initial organic matter, Si and fauna per box from ERSEM states in '//trim(path))
+   contains
+      logical function get(nm)
+         character(len=*), intent(in) :: nm
+         integer :: iv
+         get = nf90_inq_varid(ncid, nm, iv) == nf90_noerr
+         if (.not. get) then
+            call logmsg('  (not in the file: '//nm//'; the MUSE namelist value is kept)')
+            return
+         end if
+         call nc(nf90_get_var(ncid, iv, a), 'read '//nm)
+      end function
+   end subroutine
+
+   subroutine muse_step(t)
+      ! one bed step from t_last to t (s, model time), for every box
+      real(rk), intent(in) :: t
+      integer :: b, m, q, e, ierr, st(MPI_STATUS_SIZE), req(nbox)
+      real(rk), allocatable :: v(:,:), r(:,:)
+      real(rk) :: tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), w0(nmap, nbox), dt, amt, dw, de, sc
+      real(rk) :: fo0(2), dbed
+      dt = t - t_last
+      if (dt <= 0.0_rk) return
+      ! diagnostics (TA, bed PAR) of the accepted state
+      call refresh_outputs(t)
+      call compute_totals(cc, tot0)
+      call state_mass(cc, m0)
+      allocate(v(len_step(), nbox), r(len_reply(), nbox))
+      do b = 1, nbox
+         v(1, b) = t_last - t0_run
+         v(2, b) = dt
+         v(3, b) = vol(kb(b), b)/area(b)
+         v(4, b) = temp(kb(b), b)
+         v(5, b) = salt(kb(b), b)
+         v(6, b) = bed_par(b)
+         do m = 1, nmap
+            w0(m, b) = host_value(m, b)*map_scale(m)
+            v(6 + m, b) = w0(m, b)
+         end do
+         do m = 1, ndep
+            amt = cc(cell(kb(b), b), n_int + jdep(m))
+            v(6 + nmap + m, b) = amt*dep_scale(m)
+            cc(cell(kb(b), b), n_int + jdep(m)) = 0.0_rk
+         end do
+         v(7 + nmap + ndep, b) = erosion_rate(b)
+         call MPI_Isend(v(:, b), len_step(), MPI_DOUBLE_PRECISION, b, tag_step, comm, req(b), ierr)
+      end do
+      do b = 1, nbox
+         call MPI_Recv(r(:, b), len_reply(), MPI_DOUBLE_PRECISION, b, tag_reply, comm, st, ierr)
+      end do
+      call MPI_Waitall(nbox, req, MPI_STATUSES_IGNORE, ierr)
+      do b = 1, nbox
+         if (r(2*nmap + 15, b) < 0.5_rk) then
+            write (line, '(a,i0)') 'non-finite MUSE state in box ', b
+            call fatal('box_muse', trim(line))
+         end if
+         nsplit_max = max(nsplit_max, nint(r(2*nmap + 14, b)))
+         fo0 = feox(:, b)
+         feox(:, b) = r(2*nmap + 12:2*nmap + 13, b)
+         do m = 1, nmap
+            ! the host water: a state takes MUSE's value; a diagnostic's change goes to its receiving state
+            if (is_diag(m)) then
+               cc(cell(kb(b), b), idl(m)) = cc(cell(kb(b), b), idl(m)) + (r(m, b) - w0(m, b))/map_scale(m)
+            else
+               cc(cell(kb(b), b), iwx(m)) = r(m, b)/map_scale(m)
+            end if
+            ! reconciliation 1: water change * height = MUSE's exchange (+ the Fe2 oxidation's O2 and TA in the water)
+            dw = (r(m, b) - w0(m, b))*vol(kb(b), b)/area(b)
+            de = r(nmap + m, b) - wacc(m, b)
+            if (trim(map_species(m)) == 'O2') de = de - (feox(1, b) - fo0(1))
+            if (trim(map_species(m)) == 'TA') de = de - (feox(2, b) - fo0(2))
+            sc = max(abs(r(m, b))*vol(kb(b), b)/area(b), abs(de), tiny(1.0_rk))
+            max_res_map = max(max_res_map, abs(dw - de)/sc)
+            if (abs(dw - de)/sc > check_tol) then
+               write (line, '(a,i0,2a,3es14.6)') 'box ', b, ': mapped water change differs from the MUSE exchange: ', &
+                  trim(map_species(m)), dw, de, abs(dw - de)/sc
+               call fatal('box_muse', trim(line))
+            end if
+            wacc(m, b) = r(nmap + m, b)
+         end do
+         bed_inv(:, b) = r(2*nmap + 1:2*nmap + 7, b)
+         ! resuspended matter into the bottom cell (mmol m-2 -> host units per m3)
+         do m = 1, nres
+            cc(cell(kb(b), b), ires(m)) = cc(cell(kb(b), b), ires(m)) + &
+               r(2*nmap + 15 + m, b)*res_scale(m)*area(b)/vol(kb(b), b)
+            res_sum(m) = res_sum(m) + r(2*nmap + 15 + m, b)*area(b)
+         end do
+         bed_exp(:, b) = r(2*nmap + 8:2*nmap + 11, b)
+      end do
+      call compute_totals(cc, tot1)
+      call state_mass(cc, m1)
+      bud_bed = bud_bed + (tot1 - tot0)
+      mass_bed = mass_bed + (m1 - m0)
+      ! reconciliation 2: host total + bed inventory (+ N2 removed) unchanged across the step, per box and quantity
+      do q = 1, ncqm
+         e = cq_element(q)
+         do b = 1, nbox
+            dbed = bed_total(e, b) - bed_prev(e, b)
+            sc = max(abs(tot0(b, iq(q))), abs(bed_total(e, b)*area(b)), tiny(1.0_rk))
+            max_res_cq = max(max_res_cq, abs(tot1(b, iq(q)) - tot0(b, iq(q)) + dbed*area(b))/sc)
+            if (abs(tot1(b, iq(q)) - tot0(b, iq(q)) + dbed*area(b))/sc > check_tol) then
+               write (line, '(a,i0,2a,3es14.6)') 'box ', b, ': bed step does not conserve ', trim(cq_name(q)), &
+                  tot1(b, iq(q)) - tot0(b, iq(q)), dbed*area(b), abs(tot1(b, iq(q)) - tot0(b, iq(q)) + dbed*area(b))/sc
+               call fatal('box_muse', trim(line))
+            end if
+         end do
+      end do
+      bed_prev = bed_cur_all()
+      n_bed_steps = n_bed_steps + 1
+      t_last = t
+   end subroutine
+
+   real(rk) function bed_total(e, b)
+      ! the bed's element inventory incl. what left through the shadow water (N2 removed; S, Ca supplied are external)
+      integer, intent(in) :: e, b
+      bed_total = bed_inv(e, b)
+      if (e == 2) bed_total = bed_total + bed_exp(1, b)
+   end function
+
+   function bed_cur_all() result(a)
+      real(rk) :: a(7, nbox)
+      integer :: e, b
+      do b = 1, nbox
+         do e = 1, 7
+            a(e, b) = bed_total(e, b)
+         end do
+      end do
+   end function
+
+   subroutine muse_output(t)
+      real(rk), intent(in) :: t
+      integer :: b, ierr
+      real(rk), allocatable :: v(:)
+      allocate(v(len_step()))
+      v = 0.0_rk
+      v(1) = t - t0_run
+      do b = 1, nbox
+         call MPI_Send(v, len_step(), MPI_DOUBLE_PRECISION, b, tag_out, comm, ierr)
+      end do
+   end subroutine
+
+   subroutine muse_finish(save)
+      logical, intent(in) :: save
+      integer :: b, ierr
+      real(rk), allocatable :: v(:)
+      allocate(v(len_step()))
+      v = 0.0_rk
+      if (save) v(1) = 1.0_rk
+      do b = 1, nbox
+         call MPI_Send(v, len_step(), MPI_DOUBLE_PRECISION, b, tag_fin, comm, ierr)
+      end do
+      ! every bed rank confirms (state saved, files closed) before MPI ends
+      do b = 1, nbox
+         call MPI_Recv(v, 1, MPI_DOUBLE_PRECISION, b, tag_reply, comm, MPI_STATUS_IGNORE, ierr)
+      end do
+      call MPI_Finalize(ierr)
+   end subroutine
+
+   subroutine muse_mpi_end()
+      ! the end of a run without the MUSE bed (one rank)
+      integer :: ierr
+      call MPI_Finalize(ierr)
+   end subroutine
+
+   subroutine muse_report(tot_start, tot_end, tr_all, sk_all, bio_all)
+      ! the domain budget with the bed: host totals + bed (incl. N2 removed) against the driver's terms
+      real(rk), intent(in) :: tot_start(ncq), tot_end(ncq), tr_all(ncq), sk_all(ncq), bio_all(ncq)
+      integer :: q, e
+      real(rk) :: b0, b1, start, res
+      write (line, '(a,i0,a,es10.3,a,es10.3,a,i0)') 'MUSE bed: ', n_bed_steps, ' bed steps; per-step reconciliation, '// &
+         'largest relative mismatch: mapped water ', max_res_map, ', conserved quantities ', max_res_cq, &
+         '; largest MUSE split count ', nsplit_max
+      call logmsg(trim(line))
+      call logmsg('MUSE bed: shadow water totals, domain (mmol): N2 removed (N), SO4 supplied (S), Ca supplied, '// &
+                  'Fe2 returned as Fe(III)')
+      write (line, '(2x,4es14.6)') (sum(bed_exp(e, :)*area), e = 1, 4)
+      call logmsg(trim(line))
+      if (nres > 0) then
+         write (line, '(a,*(1x,a,es14.6))') 'MUSE bed: resuspended to the water, domain (mmol):', &
+            (trim(res_species(e))//'->'//trim(res_water(e)), res_sum(e), e = 1, nres)
+         call logmsg(trim(line))
+      end if
+      call logmsg('conserved quantities with the MUSE bed (domain, units*m3): host start, host end, bed start, bed end '// &
+                  '(incl. N2 removed), bed-step change of the host, closure residual (relative to the start total)')
+      do q = 1, ncqm
+         e = cq_element(q)
+         b0 = sum(bed_inv0(e, :)*area)
+         b1 = sum(bed_cur_all_e(e)*area)
+         start = tot_start(iq(q))
+         ! end - start = transport (incl. boundary) + sinking + bio + bed-step change; the bed's change cancels the last
+         res = (tot_end(iq(q)) + b1) - (start + b0) - (tr_all(iq(q)) + sk_all(iq(q)) + bio_all(iq(q)))
+         write (line, '(2x,a24,6es14.6)') cq_name(q), start, tot_end(iq(q)), b0, b1, sum(bud_bed(:, iq(q))), &
+            res/max(abs(start + b0), tiny(1.0_rk))
+         call logmsg(trim(line))
+      end do
+   contains
+      function bed_cur_all_e(e) result(a)
+         integer, intent(in) :: e
+         real(rk) :: a(nbox)
+         integer :: b
+         do b = 1, nbox
+            a(b) = bed_total(e, b)
+         end do
+      end function
+   end subroutine
+
+   ! --------------------------------------------------------------------------------------------------------------
+   real(rk) function host_value(m, b)
+      integer, intent(in) :: m, b
+      real(rk), pointer :: p(:,:)
+      if (is_diag(m)) then
+         p => model%get_interior_diagnostic_data(idx(m))
+         if (.not. associated(p)) call fatal('box_muse', 'diagnostic '//trim(map_water(m))//' is not computed')
+         host_value = p(kb(b), b)
+      else
+         host_value = cc(cell(kb(b), b), iwx(m))
+      end if
+   end function
+
+   real(rk) function erosion_rate(b)
+      ! ERSEM benthic_erosion: v_er = M max(0, tau/rho - v_cr^2) / (1000 (1 - porosity) rho_grain) * 86400 (m d-1)
+      integer, intent(in) :: b
+      real(rk) :: r
+      erosion_rate = 0.0_rk
+      if (nres == 0) return
+      r = rho(kb(b), b)
+      if (r < 500.0_rk) r = 1000.0_rk + r     ! sigma-type density anomaly (as main.F90)
+      erosion_rate = er_m*max(0.0_rk, taub(b)/r - er_vcr**2)/(1000.0_rk*(1.0_rk - er_porosity)*2650.0_rk)*86400.0_rk
+   end function
+
+   real(rk) function bed_par(b)
+      integer, intent(in) :: b
+      real(rk), pointer :: p(:,:)
+      bed_par = 0.0_rk
+      if (idpar == 0) return
+      p => model%get_interior_diagnostic_data(idpar)
+      if (.not. associated(p)) call fatal('box_muse', 'diagnostic '//trim(par_diag)//' is not computed')
+      bed_par = max(p(kb(b), b), 0.0_rk)
+   end function
+
+   integer function diag_index(name)
+      character(len=*), intent(in) :: name
+      integer :: j
+      diag_index = 0
+      do j = 1, size(model%interior_diagnostic_variables)
+         if (model%interior_diagnostic_variables(j)%name == name) diag_index = j
+      end do
+   end function
+
+   subroutine nc(status, where)
+      integer,          intent(in) :: status
+      character(len=*), intent(in) :: where
+      if (status /= nf90_noerr) call fatal('box_muse', trim(where)//': '//trim(nf90_strerror(status)))
+   end subroutine
+
+end module box_muse

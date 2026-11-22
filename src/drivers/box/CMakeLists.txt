@@ -92,6 +92,41 @@ elseif(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
   target_compile_options(fabm_box PRIVATE -ffree-line-length-none)
 endif()
 
+# jsasaki 2026-11-22: muse-ersem-box (TB-FVCOM box-ersem/docs/muse_ersem_box.md): the MUSE bed under every box, one
+# MPI rank per bed column (benthic_model = 'muse'). Default OFF: the serial driver is unchanged. The MUSE sources are
+# compiled from MUSE_SOURCE_DIR (default: the s51c6 snapshot) with the s51c6 build definitions; MUSE's module
+# benthos_shared_laws (a superset of ERSEM's module of that name) is renamed in build-tree copies of the sources.
+option(FABM_BOX_MUSE "MUSE bed columns on MPI ranks (benthic_model = 'muse')" OFF)
+if(FABM_BOX_MUSE)
+  set(MUSE_SOURCE_DIR "$ENV{WORK_DIR}/Github/muse/docs/carb_s10m/rev51/source/src" CACHE PATH "MUSE engine sources")
+  if(NOT EXISTS "${MUSE_SOURCE_DIR}/muse_engine.F90")
+    message(FATAL_ERROR "MUSE_SOURCE_DIR=${MUSE_SOURCE_DIR} has no muse_engine.F90")
+  endif()
+  find_package(MPI REQUIRED COMPONENTS Fortran)
+  # copies in the build tree with the module renamed (CMake's module scanner does not see preprocessor renames);
+  # the MUSE source itself is never modified
+  set(_muse_srcs)
+  foreach(_f sed_grid sed_network_c benthos_shared_laws sed_network_x sed_monolithic sed_transport mpb_migration
+             muse_engine)
+    file(READ "${MUSE_SOURCE_DIR}/${_f}.F90" _txt)
+    string(REPLACE "benthos_shared_laws" "muse_benthos_shared_laws" _txt "${_txt}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/muse_src/${_f}.F90" "${_txt}")
+    list(APPEND _muse_srcs "${CMAKE_CURRENT_BINARY_DIR}/muse_src/${_f}.F90")
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${MUSE_SOURCE_DIR}/muse_engine.F90)
+  add_library(box_muse_engine STATIC ${_muse_srcs})
+  target_compile_definitions(box_muse_engine PRIVATE S10M_F S46_B S46_F S46_OM4)
+  set_property(TARGET box_muse_engine PROPERTY Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules_muse)
+  add_dependencies(box_muse_engine fabm_models_ersem)
+  target_include_directories(box_muse_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse"
+                             $<TARGET_PROPERTY:fabm_models_ersem,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_sources(fabm_box PRIVATE box_muse_cfg.F90 box_muse_server.F90 box_muse.F90)
+  target_compile_definitions(fabm_box PRIVATE BOX_MUSE S10M_F S46_B S46_F S46_OM4)
+  target_include_directories(fabm_box PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse")
+  target_link_libraries(fabm_box PRIVATE box_muse_engine fabm MPI::MPI_Fortran)
+  message(STATUS "fabm_box: MUSE bed from ${MUSE_SOURCE_DIR}")
+endif()
+
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
   set(CMAKE_INSTALL_PREFIX "$ENV{HOME}/local/fabm/box" CACHE PATH "Installation prefix" FORCE)
 endif()

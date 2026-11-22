@@ -20,6 +20,10 @@ program fabm_box
    use box_transport
    use box_fabm
    use box_output
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed on MPI ranks 1..nbox (box_muse, box_muse_server)
+   use box_muse
+#endif
 
    implicit none
 
@@ -43,6 +47,10 @@ program fabm_box
 
    cfg = 'box.nml'
    if (command_argument_count() >= 1) call get_command_argument(1, cfg)
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: MPI start; the bed ranks serve their column and stop inside
+   call muse_mpi_start(cfg)
+#endif
    call logmsg('------------------------------------------------------------------------')
    call logmsg('FABM box driver; configuration: '//trim(cfg))
    call read_config(cfg)
@@ -80,6 +88,10 @@ program fabm_box
    ncell_used = sum(kbot)
 
    ! FABM
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: the diagnostics the bed reads (bed PAR, TA) must be computed
+   if (benthic_model == 'muse') call muse_extra_diagnostics(benthic_config, output_diagnostics)
+#endif
    call init_fabm(fabm_yaml, dt_bio, ode_method, adaptive_dt, min_dt_fraction, repair_state, env_names, env_values, &
                   output_diagnostics)
    allocate(names(n_int), nrd(n_int), npd(n_int))
@@ -115,6 +127,10 @@ program fabm_box
    record_fluxes = output_budgets
    call refresh_outputs(t_start)
    call write_output(t_start, tot0)
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: the bed columns start from the initial bottom water
+   if (benthic_model == 'muse') call muse_init(benthic_config, t_start, benthic_interval*dt_bio)
+#endif
 
    ! ------------------------------------------------------------------------------------------------ time loop
    wall_tr = 0.0_rk; wall_sk = 0.0_rk; wall_bio = 0.0_rk
@@ -194,7 +210,12 @@ program fabm_box
       end do
 
       ! 4. benthic hook (MUSE)
-      if (benthic_model /= 'none' .and. mod(istep, benthic_interval) == 0) then
+      ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed step (from the previous bed step to tend; also at the last step)
+      if (benthic_model == 'muse' .and. (mod(istep, benthic_interval) == 0 .or. istep == nsteps)) then
+#ifdef BOX_MUSE
+         call muse_step(tend)
+#endif
+      else if (benthic_model /= 'none' .and. mod(istep, benthic_interval) == 0) then
          call benthic_step(benthic_interval*dt_bio, tend, ok)
          if (.not. ok) call fatal('fabm_box', 'benthic_step failed')
       end if
@@ -207,6 +228,10 @@ program fabm_box
          call update_geometry()
          call refresh_outputs(tend)
          call write_output(tend, tot1)
+#ifdef BOX_MUSE
+         ! jsasaki 2026-11-22: muse-ersem-box: the bed columns write their flux records (MUSE flux.csv per box)
+         if (benthic_model == 'muse') call muse_output(tend)
+#endif
       end if
       if (mod(istep, max(1, nsteps/10)) == 0) then
          write (line, '(a,a,a,i3,a)') '  ', model_time_string(tend), '  ', nint(100.0*istep/nsteps), ' %'
@@ -259,6 +284,14 @@ program fabm_box
       end do
    end if
    !<--- jsasaki 2026-11-22
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: the domain budget with the bed (the per-variable table above excludes it)
+   if (benthic_model == 'muse') then
+      call compute_totals(cc, tot1)
+      call muse_report(bud_total0, sum(tot1, dim=1), sum(bud(:, :, it_transport), dim=1), &
+                       sum(bud(:, :, it_sinking), dim=1), sum(bud(:, :, it_bio), dim=1))
+   end if
+#endif
    write (line, '(a,f10.3,a,f10.3,a,f10.3,a,f10.3,a)') 'wall clock: total ', wall_tot, ' s (transport ', wall_tr, &
       ' s, sinking ', wall_sk, ' s, FABM ', wall_bio, ' s)'
    call logmsg(trim(line))
@@ -271,6 +304,14 @@ program fabm_box
       1.0e6_rk*wall_bio/(real(max(n_rhs_evals, 1_8), rk)*ncell_used), ' us'
    call logmsg(trim(line))
    call close_operator()
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box: the bed ranks save their state (state_out) and stop; MPI ends
+   if (benthic_model == 'muse') then
+      call muse_finish(.true.)
+   else
+      call muse_mpi_end()
+   end if
+#endif
    call logmsg('fabm_box: done')
 
 contains

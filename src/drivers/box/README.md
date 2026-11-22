@@ -43,6 +43,14 @@ flows and the environment, recorded from an FVCOM run and aggregated by `boxtool
    `box_fabm` exposes the bottom-cell accessors (`bottom_slot`, `bottom_cell_thickness`,
    `bottom_cell_volume`, `bed_area`, `interior_index`, `bottom_cell_value`, `set_bottom_cell_value`) and a
    no-op `benthic_step(dt, t, ok)` called every `benthic_interval` steps when a benthic model is selected.
+   `benthic_model = 'muse'` (build option `FABM_BOX_MUSE`, 2026-11-22; TB-FVCOM `box-ersem/docs/muse_ersem_box.md`):
+   the MUSE multilayer bed under every box, one MPI rank per bed column (`mpiexec -n nbox+1`; rank 0 is this
+   driver, `box_muse.F90`; ranks 1..nbox run MUSE's engine, `box_muse_server.F90`). `benthic_config` names the
+   MUSE configuration file (`&box_muse`: mapped bottom-water variables, deposition receivers, budget elements; plus
+   MUSE's own groups). Every bed step harvests the receivers, lets MUSE solve bed + bottom water implicitly over the
+   hook interval and writes the water back; per step the mapped water change is reconciled with MUSE's exchange
+   ledger and every mapped conserved quantity (host + bed) is checked to stay constant; the log ends with the domain
+   budget including the bed. MUSE sources: `MUSE_SOURCE_DIR` (default the muse s51c6 snapshot), compiled read-only.
 5. **Budgets** per box and for the domain for every FABM conserved quantity (interior × volume + bed and
    surface × area): cumulative river, OBC in/out, P−E, operator volume corrections, transport change, sinking
    change, FABM-step change, surface and bottom net sources (stage-weighted rates of accepted steps) and signed

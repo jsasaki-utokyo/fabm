@@ -1,0 +1,129 @@
+! Box driver for FABM: configuration of the MUSE bed (muse-ersem-box; TB-FVCOM box-ersem/docs/muse_ersem_box.md).
+! The namelist &box_muse sits in the MUSE configuration file (box_run%benthic_config), next to MUSE's own groups
+! (&column, &params, ...). Rank 0 (the box driver) and every bed rank read it.
+module box_muse_cfg
+
+   implicit none
+
+   public
+
+   integer, parameter :: mrk = selected_real_kind(15, 300)
+   integer, parameter :: maxm = 32, maxt = 3, maxq = 8
+   integer, parameter :: tag_init = 1, tag_step = 2, tag_out = 3, tag_fin = 4, tag_reply = 5
+
+   ! dissolved exchange: MUSE species <-> host variable of the bottom cell (an interior state or diagnostic), the
+   ! host units -> mmol m-3 factor, and optionally a host state that receives the increment instead (map_water is
+   ! then a diagnostic that acts as a state variable, e.g. ERSEM's O3_TA whose sources go to O3_bioalk)
+   character(len=64) :: map_species(maxm) = '', map_water(maxm) = '', map_delta(maxm) = ''
+   real(mrk) :: map_scale(maxm) = 1.0_mrk
+   ! deposition receivers (host bottom states, emptied every bed step) -> MUSE species with fractions
+   character(len=64) :: dep_pool(maxm) = ''
+   real(mrk) :: dep_scale(maxm) = 1.0_mrk
+   character(len=8) :: dep_species(maxt, maxm) = ''
+   real(mrk) :: dep_fraction(maxt, maxm) = 0.0_mrk
+   ! bed PAR: an interior diagnostic of the host (W m-2) read in the bottom cell; '' = 0
+   character(len=64) :: par_diag = 'light_parEIR'
+   ! budgets: host conserved quantities and the MUSE element (1 C, 2 N, 3 P, 4 Si, 5 S, 6 Fe, 7 Ca) of each
+   character(len=64) :: cq_name(maxq) = ''
+   integer :: cq_element(maxq) = 0
+   ! initial bed: ERSEM benthic states by box from this NetCDF file (the driver's init file); '' = the MUSE namelist
+   ! values for every box. state_in: directory with box_NNN.state of an earlier run (replaces both)
+   character(len=1024) :: bed_init_file = '', state_in = '', state_out = '', out_dir = 'muse_out'
+   ! shadow water of the MUSE species without a host variable
+   logical :: reset_so4 = .true.       ! SO4, Ca reset to seawater at the bottom salinity every bed step
+   logical :: remove_n2 = .true.       ! N2 removed every bed step (denitrified N leaves the system)
+   logical :: fe_ox = .true.           ! escaped Fe2 oxidised (0.25 O2, -2 TA per Fe) and returned as Fe(III)
+   ! relative mismatch of the per-step reconciliations that stops the run
+   real(mrk) :: check_tol = 1.0e-9_mrk
+   ! resuspension (ERSEM benthic_erosion + benthic_column_particulate_matter 'resuspension', ported): erosion rate
+   ! v_er = er_m max(0, tau/rho - er_vcr^2) / (1000 (1 - er_porosity) 2650) 86400 (m d-1); the flux of each listed MUSE
+   ! solid is v_er x its bulk concentration in the top cell, capped at er_max_rel (d-1) x its column inventory and at
+   ! the top cell's content; it goes to res_water (host units per mmol: res_scale) in the bottom cell
+   character(len=8)  :: res_species(maxm) = ''
+   character(len=64) :: res_water(maxm) = ''
+   real(mrk) :: res_scale(maxm) = 1.0_mrk
+   real(mrk) :: er_m = 100.0_mrk, er_vcr = 0.02_mrk, er_porosity = 0.75_mrk, er_max_rel = 4.0_mrk
+
+   namelist /box_muse/ map_species, map_water, map_delta, map_scale, dep_pool, dep_scale, dep_species, dep_fraction, &
+                       par_diag, cq_name, cq_element, bed_init_file, state_in, state_out, out_dir, reset_so4, &
+                       remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
+                       er_max_rel
+
+   integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
+
+   ! per-box initial values sent to a bed rank (ERSEM -> MUSE &om_init_ersem / &benthos), in this order
+   integer, parameter :: noi = 21
+   character(len=16), parameter :: oi_name(noi) = [character(len=16) :: 'q6_c', 'q6_n', 'q6_p', 'q6_s', 'q6_pen', &
+      'q6_n_pen', 'q6_p_pen', 'q6_s_pen', 'q7_c', 'q7_n', 'q7_p', 'q7_pen', 'q7_n_pen', 'q7_p_pen', 'q1_c', 'q1_n', &
+      'q1_p', 'bl2_c', 'si_inv', 'y2_c', 'y4_c']
+
+contains
+
+   subroutine read_muse_cfg(path, ok, msg)
+      character(len=*), intent(in)  :: path
+      logical,          intent(out) :: ok
+      character(len=*), intent(out) :: msg
+      integer :: u, ios, m
+      ok = .false.
+      open (newunit=u, file=trim(path), status='old', action='read', iostat=ios)
+      if (ios /= 0) then
+         msg = 'cannot open the MUSE configuration '//trim(path)
+         return
+      end if
+      read (u, nml=box_muse, iostat=ios)
+      close (u)
+      if (ios /= 0) then
+         msg = 'error reading namelist box_muse in '//trim(path)
+         return
+      end if
+      nmap = count(map_species /= '')
+      ndep = count(dep_pool /= '')
+      ncqm = count(cq_name /= '')
+      nres = count(res_species /= '')
+      if (any(res_species(1:nres) == '') .or. count(res_water /= '') /= nres) then
+         msg = 'box_muse: res_species and res_water must be equally long, without gaps'
+         return
+      end if
+      if (any(map_species(1:nmap) == '') .or. count(map_water /= '') /= nmap) then
+         msg = 'box_muse: map_species and map_water must be equally long, without gaps'
+         return
+      end if
+      if (any(dep_pool(1:ndep) == '') .or. any(cq_name(1:ncqm) == '')) then
+         msg = 'box_muse: gaps in dep_pool or cq_name'
+         return
+      end if
+      do m = 1, nmap
+         if (.not. (map_scale(m) > 0.0_mrk)) then
+            msg = 'box_muse: map_scale must be > 0'
+            return
+         end if
+      end do
+      do m = 1, ndep
+         if (abs(sum(dep_fraction(:, m), mask=dep_species(:, m) /= '') - 1.0_mrk) > 1.0e-12_mrk) then
+            msg = 'box_muse: the deposition fractions of '//trim(dep_pool(m))//' must sum to 1'
+            return
+         end if
+      end do
+      if (any(cq_element(1:ncqm) < 1) .or. any(cq_element(1:ncqm) > 7)) then
+         msg = 'box_muse: cq_element must be 1..7'
+         return
+      end if
+      ok = .true.
+      msg = ''
+   end subroutine
+
+   ! message lengths (reals)
+   integer function len_init()
+      len_init = 5 + nmap + noi   ! hw, T, S, PAR, dt_bed, mapped water, initial values
+   end function
+   integer function len_step()
+      ! t, dt, hw, T, S, PAR, mapped water, harvested deposition, erosion rate
+      len_step = 7 + nmap + ndep
+   end function
+   integer function len_reply()
+      ! w(nmap), cumulative exchange acc(nmap), inventories(7), exports(4), Fe-ox O2 and TA (cumulative), nsplit, ok,
+      ! resuspended amounts of this step (nres, mmol m-2)
+      len_reply = 2*nmap + 7 + 4 + 2 + 2 + nres
+   end function
+
+end module box_muse_cfg

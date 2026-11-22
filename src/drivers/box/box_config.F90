@@ -30,6 +30,8 @@ module box_config
    logical  :: sinking = .true.                  ! FABM vertical movement
    character(len=16) :: benthic_model = 'none'   ! MUSE extension point: 'none' = FABM's own bottom states only
    integer  :: benthic_interval = 1              ! call benthic_step every N biological steps
+   ! jsasaki 2026-11-22: muse-ersem-box: the MUSE configuration file (&box_muse and MUSE's groups), benthic_model = 'muse'
+   character(len=pathlen) :: benthic_config = ''
    logical  :: check_volume = .true.             ! report drift of the integrated volume against the file volume
 
    ! &box_bc
@@ -63,7 +65,8 @@ contains
       logical :: exists
       namelist /box_run/ operator_file, fabm_yaml, start, stop, dt_bio, max_courant, max_substeps, ode_method, &
                          adaptive_dt, min_dt_fraction, repair_state, closure, vertical_closure, exchange_file, bc_file, &
-                         init_file, transport, sinking, benthic_model, benthic_interval, check_volume
+                         init_file, transport, sinking, benthic_model, benthic_interval, check_volume, &
+                         benthic_config   ! jsasaki 2026-11-22: muse-ersem-box
       namelist /box_bc/ obc_default, river_default, obc_names, obc_values, river_names, river_values
       namelist /box_env/ env_names, env_values
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
@@ -94,7 +97,17 @@ contains
       ! matrices, and FABM's default matrices omit interior and bed reactions (silently wrong results)
       if (ode_method < 1 .or. ode_method > 3) call fatal('read_config', 'ode_method must be 1 (Euler), 2 (RK2) or '// &
          '3 (RK4); the Patankar schemes 4-11 are refused because the FABM models used provide no P/D matrices')
-      if (benthic_model /= 'none') call fatal('read_config', 'benthic_model: only "none" is implemented (MUSE hook)')
+      !---> jsasaki 2026-11-22: muse-ersem-box: 'muse' (MUSE bed, build option FABM_BOX_MUSE) needs benthic_config
+#ifdef BOX_MUSE
+      if (benthic_model /= 'none' .and. benthic_model /= 'muse') &
+         call fatal('read_config', 'benthic_model must be "none" or "muse"')
+      if (benthic_model == 'muse' .and. len_trim(benthic_config) == 0) &
+         call fatal('read_config', 'benthic_model = "muse" needs benthic_config (the MUSE configuration file)')
+#else
+      if (benthic_model /= 'none') call fatal('read_config', 'benthic_model: only "none" is implemented in this '// &
+         'build ("muse" needs the build option FABM_BOX_MUSE)')
+#endif
+      !<--- jsasaki 2026-11-22
       if (benthic_interval < 1) call fatal('read_config', 'benthic_interval must be >= 1')
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
       if (output_sync_every < 0) call fatal('read_config', 'output_sync_every must be >= 0')
