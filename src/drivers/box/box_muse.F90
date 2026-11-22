@@ -17,7 +17,7 @@ module box_muse
 
    private
    public muse_mpi_start, muse_init, muse_step, muse_output, muse_finish, muse_report, muse_extra_diagnostics, &
-          muse_mpi_end
+          muse_mpi_end, muse_clear_receivers   ! jsasaki 2026-11-22: review r1 #1
 
    integer :: comm = MPI_COMM_WORLD, myrank = 0, nproc = 1
    integer :: iwx(maxm) = 0, idx(maxm) = 0, idl(maxm) = 0, jdep(maxm) = 0, idpar = 0, iq(maxq) = 0, edep(maxm) = 0
@@ -105,6 +105,35 @@ contains
          end do
          call fatal('box_muse', 'output_diagnostics list full')
       end subroutine
+   end subroutine
+
+   ! jsasaki 2026-11-22: review r1 #1: new routine (the init file's bed stocks were harvested a second time)
+   subroutine muse_clear_receivers(path)
+      ! the deposition receivers hold no stock of their own with the MUSE bed: an init file's Q1/Q6/Q7/bL2 (ERSEM's bed
+      ! stocks, which the bed ranks take over as MUSE's initial state) must not be harvested again as deposition
+      ! (review r1 #1). Called right after the initial state is read, before any total or output is taken.
+      character(len=*), intent(in) :: path
+      logical :: ok
+      character(len=512) :: msg
+      integer :: m, j, b, jd
+      real(rk) :: s
+      call read_muse_cfg(path, ok, msg)
+      if (.not. ok) call fatal('box_muse', trim(msg))
+      do m = 1, ndep
+         jd = 0
+         do j = 1, n_bt
+            if (model%bottom_state_variables(j)%name == dep_pool(m)) jd = j
+         end do
+         if (jd == 0) call fatal('box_muse', 'deposition pool '//trim(dep_pool(m))//' is not a host bottom state')
+         s = 0.0_rk
+         do b = 1, nbox
+            s = s + cc(cell(kb(b), b), n_int + jd)*area(b)
+            cc(cell(kb(b), b), n_int + jd) = 0.0_rk
+         end do
+         write (line, '(3a,es13.5,a)') 'MUSE bed: receiver ', trim(dep_pool(m)), ' emptied at the start (', s, &
+            ' units*m2; the bed ranks hold the initial bed)'
+         call logmsg(trim(line))
+      end do
    end subroutine
 
    subroutine muse_init(path, t, dt_bed)
@@ -422,9 +451,11 @@ contains
       call MPI_Finalize(ierr)
    end subroutine
 
-   subroutine muse_report(tot_start, tot_end, tr_all, sk_all, bio_all)
+   subroutine muse_report(tot_start, tot_end, tr_all, sk_all, bio_all, bnd_all, sfc_all, rep_all)
       ! the domain budget with the bed: host totals + bed (incl. N2 removed) against the driver's terms
+      ! jsasaki 2026-11-22: review r1 #5: also against the independently booked terms (boundary, surface, repair)
       real(rk), intent(in) :: tot_start(ncq), tot_end(ncq), tr_all(ncq), sk_all(ncq), bio_all(ncq)
+      real(rk), intent(in) :: bnd_all(ncq), sfc_all(ncq), rep_all(ncq)
       integer :: q, e
       real(rk) :: b0, b1, start, res
       write (line, '(a,i0,a,es10.3,a,es10.3,a,i0)') 'MUSE bed: ', n_bed_steps, ' bed steps; per-step reconciliation, '// &
@@ -453,6 +484,23 @@ contains
             res/max(abs(start + b0), tiny(1.0_rk))
          call logmsg(trim(line))
       end do
+      !---> jsasaki 2026-11-22: review r1 #5: the independent closure. Booked terms: the transport boundary (river,
+      ! OBC, P-E, volume corrections), the surface exchange (air-sea CO2), the repairs. The remainder is the net
+      ! interior source of the pelagic processes, which is zero for P and Si and for C beside air-sea, and for N is
+      ! the pelagic denitrification (not booked by ERSEM)
+      call logmsg('MUSE bed: independent closure (domain, units*m3): host+bed change, boundary, surface, repair, '// &
+                  'remainder = interior net source, remainder relative to the start total')
+      do q = 1, ncqm
+         e = cq_element(q)
+         b0 = sum(bed_inv0(e, :)*area)
+         b1 = sum(bed_cur_all_e(e)*area)
+         start = tot_start(iq(q))
+         res = (tot_end(iq(q)) + b1) - (start + b0) - bnd_all(iq(q)) - sfc_all(iq(q)) - rep_all(iq(q))
+         write (line, '(a,a24,6es14.6)') 'independent ', cq_name(q), (tot_end(iq(q)) + b1) - (start + b0), &
+            bnd_all(iq(q)), sfc_all(iq(q)), rep_all(iq(q)), res, res/max(abs(start + b0), tiny(1.0_rk))
+         call logmsg(trim(line))
+      end do
+      !<--- jsasaki 2026-11-22
    contains
       function bed_cur_all_e(e) result(a)
          integer, intent(in) :: e

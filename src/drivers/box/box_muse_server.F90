@@ -23,6 +23,7 @@ module box_muse_server
 
    integer :: ksp(maxm) = 0, kdep(maxt, maxm) = 0, kres(maxm) = 0
    real(rk) :: ores(maxm) = 0._rk, res_tot(maxm) = 0._rk
+   integer :: ucpl_g = -1   ! jsasaki 2026-11-22: review r1 #9: the coupling ledger unit
    real(rk) :: dep_base0(64) = 0._rk, inv0x(7) = 0._rk
    real(rk) :: n2_out = 0._rk, so4_in = 0._rk, ca_in = 0._rk, fe_back = 0._rk, feox_o2 = 0._rk, feox_ta = 0._rk
 
@@ -35,6 +36,10 @@ contains
       logical :: ok
       character(len=512) :: msg
       character(len=1024) :: bdir
+      character(len=1024) :: sfile   ! jsasaki 2026-11-22: review r1 #4 #8: state and shadow files
+      logical :: ex                  ! jsasaki 2026-11-22: review r1 #4
+      integer :: ucpl                ! jsasaki 2026-11-22: review r1 #9: coupling ledger file
+      real(rk) :: hw_old             ! jsasaki 2026-11-22: review r1 #8
       real(rk), allocatable :: v(:), r(:)
       real(rk) :: dt_bed, so4sw, tsec, dtd, t0d, amt, fe, fox, o2a, inv(7)
       logical :: have_state, done
@@ -83,7 +88,17 @@ contains
       external_forcing = .true.; ext_temp = v(2); ext_par = v(4)
       dt_s = dt_bed; t_end_d = dt_bed / 86400._rk; out_dt_h = dt_bed / 3600._rk; spinup_d = 0._rk
       profile_days = -1._rk
+      !---> jsasaki 2026-11-22: review r1 #4: a run never replaces an earlier one; the files to be saved at the end
+      ! must not exist yet (checked before the run, not at its end)
+      if (len_trim(state_out) > 0) then
+         write(sfile, '(a,"/box_",i3.3,".state")') trim(state_out), ibox
+         inquire(file=trim(sfile), exist=ex)
+         if (ex) call die('box_muse server: '//trim(sfile)//' exists: use a new run directory')
+      end if
       write(bdir, '(a,"/box_",i3.3)') trim(cfg_out_dir), ibox
+      inquire(file=trim(bdir)//'/flux.csv', exist=ex)
+      if (ex) call die('box_muse server: '//trim(bdir)//' holds an earlier run: use a new run directory')
+      !<--- jsasaki 2026-11-22
       out_dir = bdir
       call execute_command_line('mkdir -p "'//trim(bdir)//'"', exitstat=ios)
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir))
@@ -125,8 +140,30 @@ contains
       call setup()
       dep_base0(1:nspec) = dep
       call initial_state()
+      !---> jsasaki 2026-11-22: review r1 #2: ERSEM's Q7 starts in MUSE's slow class (OMs/ONs/OPs), the class its
+      ! deposition goes to; the engine's om_init route puts it into OMr (with q6_split(3) = 0 OMr holds only Q7)
+      if (.not. have_state) then
+         if (trim(om_init) /= 'ersem' .or. q6_split(3) /= 0._rk) &
+            call die('box_muse server: the Q7 -> OMs start needs om_init = ersem and q6_split(3) = 0')
+         c(:, iOMs) = c(:, iOMs) + c(:, iOMr); c(:, iOMr) = 0._rk
+         c(:, iONs) = c(:, iONs) + c(:, iONr); c(:, iONr) = 0._rk
+         c(:, iOPs) = c(:, iOPs) + c(:, iOPr); c(:, iOPr) = 0._rk
+         write(ulog, '(a)') 'initial ERSEM Q7 moved from OMr/ONr/OPr to OMs/ONs/OPs (the class of its deposition)'
+      end if
+      !<--- jsasaki 2026-11-22
       so4sw = 28240._rk * salinity / 35._rk * 1.025_rk
       w(iSO4) = so4sw; w(iCa) = calcium_seawater(salinity); w(iN2) = 0._rk; w(iFe2) = 0._rk
+      !---> jsasaki 2026-11-22: review r1 #8: the shadow Fe2 of a saved run is carried across the restart (mmol m-2)
+      if (have_state) then
+         write(sfile, '(a,"/box_",i3.3,".shadow")') trim(state_in), ibox
+         open(newunit=u, file=trim(sfile), status='old', action='read', iostat=ios)
+         if (ios /= 0) call die('box_muse server: cannot open '//trim(sfile))
+         read(u, *) fe
+         close(u)
+         w(iFe2) = fe / hw
+         write(ulog, '(a,es14.6,a)') 'shadow Fe2 from the saved run: ', fe, ' mmol m-2'
+      end if
+      !<--- jsasaki 2026-11-22
       do m = 1, nmap
          w(ksp(m)) = v(5 + m)
       end do
@@ -136,6 +173,19 @@ contains
       call write_flux_header()
       acc = 0._rk; acc_last = 0._rk; t_d = 0._rk; t_out_last = 0._rk
       call write_flux(0._rk, .true.)
+      !---> jsasaki 2026-11-22: review r1 #9: flux.csv holds MUSE's sediment-interface fluxes and the end-of-bed-step
+      ! state; the coupling's own transfers (shadow water, Fe2 oxidation in the water, resuspension) are in coupling.csv
+      open(newunit=ucpl, file=trim(bdir)//'/coupling.csv', status='replace', iostat=ios)
+      if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/coupling.csv')
+      ucpl_g = ucpl
+      write(ucpl, '(a)', advance='no') 'time_d,hw_m,N2_removed_N,SO4_supplied_S,Ca_supplied,Fe2_to_Fe3,Fe2ox_O2_debit,'// &
+         'Fe2ox_TA_debit,shadow_Fe2'
+      do m = 1, nres
+         write(ucpl, '(a)', advance='no') ',resusp_'//trim(res_species(m))
+      end do
+      write(ucpl, '(a)') '   # cumulative mmol m-2 of bed (TA mmol eq m-2) since the start; time = end of the last bed step'
+      call write_coupling(0._rk)
+      !<--- jsasaki 2026-11-22
       inv = inventories()
       call MPI_Send(inv, 7, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
       deallocate(v)
@@ -148,7 +198,10 @@ contains
          case (tag_step)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_step, comm, st, ierr)
             tsec = v(1); dtd = v(2) / 86400._rk; t0d = tsec / 86400._rk
+            ! jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock (mmol m-2) is kept when the water height changes
+            hw_old = hw
             call set_water_height(v(3))
+            w(iFe2) = w(iFe2) * hw_old / hw
             ext_temp = v(4); salinity = v(5); cpar%salinity = salinity; ext_par = v(6)
             do m = 1, nmap
                w(ksp(m)) = v(6 + m)
@@ -206,14 +259,24 @@ contains
             call MPI_Send(r, len_reply(), MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
          case (tag_out)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_out, comm, st, ierr)
-            if (t_d > t_out_last) call write_flux(t_d, .false.)
+            if (t_d > t_out_last) then
+               call write_flux(t_d, .false.)
+               call write_coupling(t_d)   ! jsasaki 2026-11-22: review r1 #9
+            end if
          case (tag_fin)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_fin, comm, st, ierr)
             if (v(1) > 0.5_rk .and. len_trim(state_out) > 0) then
-               write(bdir, '(a,"/box_",i3.3,".state")') trim(state_out), ibox
+               write(sfile, '(a,"/box_",i3.3,".state")') trim(state_out), ibox
                call execute_command_line('mkdir -p "'//trim(state_out)//'"', exitstat=ios)
-               call save_state(trim(bdir))
-               write(ulog, '(a)') 'state saved: '//trim(bdir)
+               call save_state(trim(sfile))
+               write(ulog, '(a)') 'state saved: '//trim(sfile)
+               !---> jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock is saved with the bed (mmol m-2)
+               write(sfile, '(a,"/box_",i3.3,".shadow")') trim(state_out), ibox
+               open(newunit=u, file=trim(sfile), status='new', action='write', iostat=ios)
+               if (ios /= 0) call die('box_muse server: cannot create '//trim(sfile))
+               write(u, '(es25.17)') w(iFe2) * hw
+               close(u)
+               !<--- jsasaki 2026-11-22
             end if
             write(ulog, '(a,4es14.6)') 'shadow water totals (mmol m-2): N2 removed (N), SO4 supplied (S), Ca supplied, '// &
                'Fe2 returned as Fe(III):', n2_out, so4_in, ca_in, fe_back
@@ -223,12 +286,25 @@ contains
                (trim(res_species(m)), res_tot(m), m = 1, nres)
             call budget_report(inv0x, .true.)
             close(uflux); close(ulog)
+            close(ucpl)   ! jsasaki 2026-11-22: review r1 #9
             call MPI_Send([1._rk], 1, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
             done = .true.
          case default
             call die('box_muse server: unknown message tag')
          end select
       end do
+   end subroutine
+
+   ! jsasaki 2026-11-22: review r1 #9: new routine, the coupling ledger record
+   subroutine write_coupling(td)
+      real(rk), intent(in) :: td
+      integer :: m
+      write(ucpl_g, '(f12.6,8(",",es16.8e3))', advance='no') td, hw, n2_out, so4_in, ca_in, fe_back, feox_o2, feox_ta, &
+         w(iFe2) * hw
+      do m = 1, nres
+         write(ucpl_g, '(",",es16.8e3)', advance='no') res_tot(m)
+      end do
+      write(ucpl_g, '(a)') ''
    end subroutine
 
    subroutine set_oi(x)

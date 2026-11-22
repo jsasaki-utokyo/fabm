@@ -105,6 +105,10 @@ program fabm_box
    t_model = t_start
    call initialize_state()
    if (len_trim(init_file) > 0) call read_init_file(init_file)
+#ifdef BOX_MUSE
+   ! jsasaki 2026-11-22: muse-ersem-box review r1 #1: the receivers start empty (the bed ranks hold the initial bed)
+   if (benthic_model == 'muse') call muse_clear_receivers(benthic_config)
+#endif
    call link_state_global()
    !---> jsasaki 2026-11-22: review r1 #5 #6 #8 #11 #12: the initial state is validated; every biological step is
    ! split at record boundaries so that transport, sinking and FABM each use the forcing of the record they lie in;
@@ -288,8 +292,12 @@ program fabm_box
    ! jsasaki 2026-11-22: muse-ersem-box: the domain budget with the bed (the per-variable table above excludes it)
    if (benthic_model == 'muse') then
       call compute_totals(cc, tot1)
+      ! jsasaki 2026-11-22: muse-ersem-box review r1 #5: independently booked terms (boundary, air-sea, repair)
       call muse_report(bud_total0, sum(tot1, dim=1), sum(bud(:, :, it_transport), dim=1), &
-                       sum(bud(:, :, it_sinking), dim=1), sum(bud(:, :, it_bio), dim=1))
+                       sum(bud(:, :, it_sinking), dim=1), sum(bud(:, :, it_bio), dim=1), &
+                       sum(bud(:, :, it_river) + bud(:, :, it_obc_in) - bud(:, :, it_obc_out) + bud(:, :, it_pe) + &
+                           bud(:, :, it_vcorr), dim=1), sum(bud(:, :, it_surface), dim=1), &
+                       sum(bud(:, :, it_repair), dim=1))
    end if
 #endif
    write (line, '(a,f10.3,a,f10.3,a,f10.3,a,f10.3,a)') 'wall clock: total ', wall_tot, ' s (transport ', wall_tr, &
