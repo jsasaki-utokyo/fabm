@@ -232,16 +232,19 @@ program fabm_box
 
       ! 4. benthic hook (MUSE)
       ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed step (from the previous bed step to tend; also at the last step)
-      if (nbs > 0) call budget_begin()   ! jsasaki 2026-11-22: PFT niche budget
+      ! jsasaki 2026-11-22: PFT niche budget: the hook term is booked only when a hook runs (review b2 #1)
       if (benthic_model == 'muse' .and. (mod(istep, benthic_interval) == 0 .or. istep == nsteps)) then
 #ifdef BOX_MUSE
+         if (nbs > 0) call budget_begin()
          call muse_step(tend)
+         if (nbs > 0) call budget_add(10)
 #endif
       else if (benthic_model /= 'none' .and. mod(istep, benthic_interval) == 0) then
+         if (nbs > 0) call budget_begin()
          call benthic_step(benthic_interval*dt_bio, tend, ok)
          if (.not. ok) call fatal('fabm_box', 'benthic_step failed')
+         if (nbs > 0) call budget_add(10)
       end if
-      if (nbs > 0) call budget_add(10)   ! jsasaki 2026-11-22: PFT niche budget (benthic hook)
 
       if (mod(istep, nout) == 0 .or. istep == nsteps) then
          call compute_totals(cc, tot1)
