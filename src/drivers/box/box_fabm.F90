@@ -62,6 +62,9 @@ module box_fabm
    integer :: max_depth = 0
    real(rk) :: smallest_dt = huge(1.0_rk)
    real(rk), allocatable :: rep_mass(:)     ! (numc) signed mass added by repairs (interior: units*m3; bed: units*m2*m2)
+   ! jsasaki 2026-11-22: box-ersem closure section 11: per box and variable: repairs that changed it, signed mass
+   integer(kind=8), allocatable :: rep_box_count(:,:)
+   real(rk), allocatable :: rep_box_mass(:,:)
    !---> jsasaki 2026-11-22: review r1 #10 #11: per-box repair and interface budgets, stage-weighted fluxes
    real(rk), allocatable :: rep_cq(:,:)     ! (nbox, ncq) signed conserved quantity added by repairs
    ! net surface and bottom sources of the conserved quantities, integrated with the stage weights of the scheme
@@ -195,6 +198,9 @@ contains
       rep_mass = 0.0_rk; rep_cq = 0.0_rk; sflux_cq = 0.0_rk; bflux_cq = 0.0_rk; sflux_acc = 0.0_rk; bflux_acc = 0.0_rk
       call set_scheme(ode)   ! jsasaki 2026-11-22: review r2 #1: also used by the Euler fallback
       !<--- jsasaki 2026-11-22
+      ! jsasaki 2026-11-22: box-ersem closure section 11: repairs per box and state variable (count, signed mass)
+      allocate(rep_box_count(nbox, numc), rep_box_mass(nbox, numc))
+      rep_box_count = 0; rep_box_mass = 0.0_rk
       allocate(cq_names(ncq), cq_units(ncq))
       do i = 1, ncq
          cq_names(i) = model%conserved_quantities(i)%name
@@ -487,6 +493,7 @@ contains
       ! clip with FABM's repair, counting the signed mass that the repair created (never silent)
       ! jsasaki 2026-11-22: review r1 #3 #11: only a finite state is repaired; signed amounts kept per box
       real(rk) :: m0(numc), m1(numc), t0(nbox, ncq), t1(nbox, ncq)
+      real(rk) :: mb0(nbox, numc), mb1(nbox, numc)   ! jsasaki 2026-11-22: section 11: per-box repair statistics
       logical :: ok
       integer :: b
       if (check_finite_used(cc) /= 0) then
@@ -495,6 +502,7 @@ contains
             trim(state_name(check_finite_used(cc))))
       end if
       call state_mass(cc, m0)
+      call state_mass_box(cc, mb0)   ! jsasaki 2026-11-22: section 11
       call compute_totals(cc, t0)
       call link_state_global()
       do b = 1, nbox
@@ -507,6 +515,11 @@ contains
       call compute_totals(cc, t1)
       rep_mass = rep_mass + (m1 - m0)
       rep_cq = rep_cq + (t1 - t0)
+      !---> jsasaki 2026-11-22: section 11: per box and variable
+      call state_mass_box(cc, mb1)
+      where (mb1 /= mb0) rep_box_count = rep_box_count + 1
+      rep_box_mass = rep_box_mass + (mb1 - mb0)
+      !<--- jsasaki 2026-11-22
       n_clip_events = n_clip_events + 1
    end subroutine
 
@@ -771,7 +784,7 @@ contains
 
    subroutine report_bio_statistics()
       character(len=256) :: line
-      integer :: j
+      integer :: j, b   ! jsasaki 2026-11-22: section 11: b
       write (line, '(a,i0,a,i0,a,es10.3,a)') 'bio step: halved steps = ', n_substep_events, ', deepest halving = ', &
          max_depth, ', smallest dt = ', smallest_dt, ' s'
       call logmsg(trim(line))
@@ -789,6 +802,18 @@ contains
                call logmsg(trim(line))
             end if
          end do
+         !---> jsasaki 2026-11-22: box-ersem closure section 11: per box (repairs that changed the variable there)
+         call logmsg('bio step: repairs per box: variable, box, count, signed mass')
+         do j = 1, numc
+            do b = 1, nbox
+               if (rep_box_count(b, j) > 0) then
+                  write (line, '(a,a,1x,i0,1x,i0,es14.6)') 'repair_box ', trim(state_name(j)), b, rep_box_count(b, j), &
+                     rep_box_mass(b, j)
+                  call logmsg(trim(line))
+               end if
+            end do
+         end do
+         !<--- jsasaki 2026-11-22
       end if
       if (len_trim(first_muted_message) > 0) call logmsg('bio step: first invalid state: '//trim(first_muted_message))
    end subroutine
@@ -888,6 +913,25 @@ contains
             end do
             if (n_bt > 0) tot(b, q) = tot(b, q) + area(b)*sum(w_bt(q, :)*c(kb(b), b, n_int+1:n_int+n_bt))
             if (n_sf > 0) tot(b, q) = tot(b, q) + area(b)*sum(w_sf(q, :)*c(nlayer, b, n_int+n_bt+1:numc))
+         end do
+      end do
+   end subroutine
+
+   ! jsasaki 2026-11-22: box-ersem closure section 11: mass of every state variable per box (as state_mass)
+   subroutine state_mass_box(c, m)
+      real(rk), intent(in)  :: c(nlayer, nbox, numc)
+      real(rk), intent(out) :: m(nbox, numc)
+      integer :: b, j
+      m = 0.0_rk
+      do b = 1, nbox
+         do j = 1, n_int
+            m(b, j) = sum(vol(kb(b):nlayer, b)*c(kb(b):nlayer, b, j))
+         end do
+         do j = n_int + 1, n_int + n_bt
+            m(b, j) = area(b)*c(kb(b), b, j)
+         end do
+         do j = n_int + n_bt + 1, numc
+            m(b, j) = area(b)*c(nlayer, b, j)
          end do
       end do
    end subroutine
