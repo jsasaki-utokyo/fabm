@@ -17,7 +17,8 @@ module box_muse
 
    private
    public muse_mpi_start, muse_init, muse_step, muse_output, muse_finish, muse_report, muse_extra_diagnostics, &
-          muse_mpi_end, muse_clear_receivers   ! jsasaki 2026-11-22: review r1 #1
+          muse_mpi_end, muse_clear_receivers, &   ! jsasaki 2026-11-22: review r1 #1
+          muse_preflight                          ! jsasaki 2026-11-22: review r2 #2
 
    integer :: comm = MPI_COMM_WORLD, myrank = 0, nproc = 1
    integer :: iwx(maxm) = 0, idx(maxm) = 0, idl(maxm) = 0, jdep(maxm) = 0, idpar = 0, iq(maxq) = 0, edep(maxm) = 0
@@ -31,6 +32,7 @@ module box_muse
    integer(kind=8) :: n_bed_steps = 0
    integer :: nsplit_max = 0
    integer :: ires(maxm) = 0
+   integer :: idkd = 0   ! jsasaki 2026-11-22: review r2 #6
    real(rk) :: res_sum(maxm) = 0.0_rk           ! resuspended, domain (mmol)
    character(len=512) :: line
 
@@ -89,6 +91,7 @@ contains
       if (.not. ok) call fatal('box_muse', trim(msg))
       if (any(names == 'all')) return
       if (len_trim(par_diag) > 0) call add(par_diag)
+      if (len_trim(kd_diag) > 0) call add(kd_diag)   ! jsasaki 2026-11-22: review r2 #6
       do m = 1, nmap
          call add(map_water(m))     ! a state name is ignored by the diagnostic selection
       end do
@@ -105,6 +108,32 @@ contains
          end do
          call fatal('box_muse', 'output_diagnostics list full')
       end subroutine
+   end subroutine
+
+   ! jsasaki 2026-11-22: review r2 #2: new routine: before any output is opened, none of the run's output files exists
+   ! (host NetCDF, every bed rank's flux.csv, the state and shadow files to be saved)
+   subroutine muse_preflight(path, host_output)
+      character(len=*), intent(in) :: path, host_output
+      logical :: ok, ex
+      character(len=512) :: msg
+      character(len=1024) :: f
+      integer :: b, k
+      call read_muse_cfg(path, ok, msg)
+      if (.not. ok) call fatal('box_muse', trim(msg))
+      inquire (file=trim(host_output), exist=ex)
+      if (ex) call fatal('box_muse', trim(host_output)//' exists: a muse-ersem-box run needs a new run directory')
+      do b = 1, nbox
+         do k = 1, 3
+            select case (k)
+            case (1); write (f, '(a,"/box_",i3.3,"/flux.csv")') trim(out_dir), b
+            case (2); write (f, '(a,"/box_",i3.3,".state")') trim(state_out), b
+            case (3); write (f, '(a,"/box_",i3.3,".shadow")') trim(state_out), b
+            end select
+            if (k > 1 .and. len_trim(state_out) == 0) cycle
+            inquire (file=trim(f), exist=ex)
+            if (ex) call fatal('box_muse', trim(f)//' exists: a muse-ersem-box run needs a new run directory')
+         end do
+      end do
    end subroutine
 
    ! jsasaki 2026-11-22: review r1 #1: new routine (the init file's bed stocks were harvested a second time)
@@ -144,6 +173,7 @@ contains
       integer :: m, j, b, q, ierr, st(MPI_STATUS_SIZE), hdr(2)
       real(rk), allocatable :: v(:), oi(:,:)
       real(rk) :: inv(7)
+      real(rk) :: inv11(11), tr(4, nbox)   ! jsasaki 2026-11-22: review r2 #3
       character(len=64) :: suf
 
       call read_muse_cfg(path, ok, msg)
@@ -192,6 +222,11 @@ contains
       if (len_trim(par_diag) > 0) then
          idpar = diag_index(par_diag)
          if (idpar == 0) call fatal('box_muse', 'no host diagnostic '//trim(par_diag))
+         ! jsasaki 2026-11-22: review r2 #6: the attenuation coefficient
+         if (len_trim(kd_diag) > 0) then
+            idkd = diag_index(kd_diag)
+            if (idkd == 0) call fatal('box_muse', 'no host diagnostic '//trim(kd_diag))
+         end if
       end if
       do q = 1, ncqm
          iq(q) = 0
@@ -225,9 +260,28 @@ contains
          call MPI_Send(v, len_init(), MPI_DOUBLE_PRECISION, b, tag_init, comm, ierr)
       end do
       do b = 1, nbox
-         call MPI_Recv(inv, 7, MPI_DOUBLE_PRECISION, b, tag_reply, comm, st, ierr)
-         bed_inv(:, b) = inv
+         ! jsasaki 2026-11-22: review r2 #3: + the C, N, P, Si transferred from ERSEM (the initialisation ledger)
+         call MPI_Recv(inv11, 11, MPI_DOUBLE_PRECISION, b, tag_reply, comm, st, ierr)
+         bed_inv(:, b) = inv11(1:7)
+         tr(:, b) = inv11(8:11)
       end do
+      !---> jsasaki 2026-11-22: review r2 #3: the initialisation ledger, before the coupled budget's baseline
+      if (all(tr >= 0.0_rk)) then
+         call logmsg('MUSE bed: initialisation ledger, domain (mmol): C N P Si transferred from ERSEM; MUSE start; '// &
+                     'difference (MUSE analytic pore water and minerals)')
+         write (line, '(2x,a,4es13.5)') 'transferred ', (sum(tr(j, :)*area), j = 1, 4)
+         call logmsg(trim(line))
+         write (line, '(2x,a,4es13.5)') 'MUSE start  ', (sum(bed_inv(j, :)*area), j = 1, 4)
+         call logmsg(trim(line))
+         write (line, '(2x,a,4es13.5)') 'difference  ', (sum((bed_inv(j, :) - tr(j, :))*area), j = 1, 4)
+         call logmsg(trim(line))
+         do b = 1, nbox
+            write (line, '(a,i3,a,4es13.5)') '  box ', b, ' difference (mmol m-2) C N P Si', bed_inv(1:4, b) - tr(:, b)
+            call logmsg(trim(line))
+         end do
+         if (len_trim(bed_init_file) > 0) call report_untransferred(bed_init_file)
+      end if
+      !<--- jsasaki 2026-11-22
       bed_inv0 = bed_inv
       allocate(bed_prev(7, nbox))
       bed_prev = bed_cur_all()
@@ -301,6 +355,26 @@ contains
       end function
    end subroutine
 
+   ! jsasaki 2026-11-22: review r2 #3: new routine: ERSEM bed stocks of the init file that MUSE does not take over
+   ! (their own units x m2, domain totals); they leave the system at the start by design (MUSE's analytic start)
+   subroutine report_untransferred(path)
+      character(len=*), intent(in) :: path
+      character(len=16), parameter :: nm(14) = [character(len=16) :: 'H1_c', 'H2_c', 'Y3_c', 'Q17_c', 'Q17_n', &
+         'Q17_p', 'G2_o', 'G3_c', 'K1_p', 'K3_n', 'K4_n', 'K_H2S_h', 'K_S0_e', 'ben_nit_G4n']
+      integer :: ncid, iv, i
+      real(rk) :: a(nbox)
+      call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
+      call logmsg('MUSE bed: ERSEM bed stocks in the init file not taken over (units*m2; MUSE starts these from its '// &
+                  'analytic profiles or without them):')
+      do i = 1, size(nm)
+         if (nf90_inq_varid(ncid, trim(nm(i)), iv) /= nf90_noerr) cycle
+         call nc(nf90_get_var(ncid, iv, a), 'read '//trim(nm(i)))
+         write (line, '(4x,a16,es13.5)') nm(i), sum(a*area)
+         call logmsg(trim(line))
+      end do
+      call nc(nf90_close(ncid), 'close '//trim(path))
+   end subroutine
+
    subroutine muse_step(t)
       ! one bed step from t_last to t (s, model time), for every box
       real(rk), intent(in) :: t
@@ -332,6 +406,8 @@ contains
             cc(cell(kb(b), b), n_int + jdep(m)) = 0.0_rk
          end do
          v(7 + nmap + ndep, b) = erosion_rate(b)
+         ! jsasaki 2026-11-22: review r2 #7: the forcing record of this bed step (T, S, PAR, stress)
+         v(8 + nmap + ndep, b) = rec_time(current_rec) - t0_run
          call MPI_Isend(v(:, b), len_step(), MPI_DOUBLE_PRECISION, b, tag_step, comm, req(b), ierr)
       end do
       do b = 1, nbox
@@ -544,6 +620,29 @@ contains
       p => model%get_interior_diagnostic_data(idpar)
       if (.not. associated(p)) call fatal('box_muse', 'diagnostic '//trim(par_diag)//' is not computed')
       bed_par = max(p(kb(b), b), 0.0_rk)
+      !---> jsasaki 2026-11-22: review r2 #6: ERSEM's parEIR is the layer mean (light_iop.F90:90); the bed sees the
+      ! flux at the lower face, E_mean x / expm1(x) with x = Kd h
+      if (idkd > 0) then
+         block
+            real(rk), pointer :: q(:,:)
+            real(rk) :: x
+            q => model%get_interior_diagnostic_data(idkd)
+            if (.not. associated(q)) call fatal('box_muse', 'diagnostic '//trim(kd_diag)//' is not computed')
+            x = max(q(kb(b), b), 0.0_rk)*vol(kb(b), b)/area(b)
+            if (x > 1.0e-8_rk) bed_par = bed_par*x/expm1_(x)
+         end block
+      end if
+      !<--- jsasaki 2026-11-22
+   end function
+
+   ! jsasaki 2026-11-22: review r2 #6: exp(x) - 1 without cancellation for small x
+   real(rk) function expm1_(x)
+      real(rk), intent(in) :: x
+      if (abs(x) < 1.0e-5_rk) then
+         expm1_ = x*(1.0_rk + 0.5_rk*x)
+      else
+         expm1_ = exp(x) - 1.0_rk
+      end if
    end function
 
    integer function diag_index(name)

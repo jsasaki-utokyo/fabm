@@ -108,6 +108,8 @@ program fabm_box
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box review r1 #1: the receivers start empty (the bed ranks hold the initial bed)
    if (benthic_model == 'muse') call muse_clear_receivers(benthic_config)
+   ! jsasaki 2026-11-22: muse-ersem-box review r2 #2: a MUSE run never replaces an earlier output file
+   if (benthic_model == 'muse') call muse_preflight(benthic_config, output_file)
 #endif
    call link_state_global()
    !---> jsasaki 2026-11-22: review r1 #5 #6 #8 #11 #12: the initial state is validated; every biological step is

@@ -24,6 +24,7 @@ module box_muse_server
    integer :: ksp(maxm) = 0, kdep(maxt, maxm) = 0, kres(maxm) = 0
    real(rk) :: ores(maxm) = 0._rk, res_tot(maxm) = 0._rk
    integer :: ucpl_g = -1   ! jsasaki 2026-11-22: review r1 #9: the coupling ledger unit
+   real(rk) :: rec_d = 0._rk   ! jsasaki 2026-11-22: review r2 #7: start of the forcing record of the last bed step (d)
    real(rk) :: dep_base0(64) = 0._rk, inv0x(7) = 0._rk
    real(rk) :: n2_out = 0._rk, so4_in = 0._rk, ca_in = 0._rk, fe_back = 0._rk, feox_o2 = 0._rk, feox_ta = 0._rk
 
@@ -40,6 +41,7 @@ contains
       logical :: ex                  ! jsasaki 2026-11-22: review r1 #4
       integer :: ucpl                ! jsasaki 2026-11-22: review r1 #9: coupling ledger file
       real(rk) :: hw_old             ! jsasaki 2026-11-22: review r1 #8
+      real(rk) :: tr4(4)             ! jsasaki 2026-11-22: review r2 #3: C N P Si transferred from ERSEM
       real(rk), allocatable :: v(:), r(:)
       real(rk) :: dt_bed, so4sw, tsec, dtd, t0d, amt, fe, fox, o2a, inv(7)
       logical :: have_state, done
@@ -183,11 +185,31 @@ contains
       do m = 1, nres
          write(ucpl, '(a)', advance='no') ',resusp_'//trim(res_species(m))
       end do
-      write(ucpl, '(a)') '   # cumulative mmol m-2 of bed (TA mmol eq m-2) since the start; time = end of the last bed step'
+      ! jsasaki 2026-11-22: review r2 #7 #8: the forcing record and the exchange of every mapped species; no comment in
+      ! the header (units and conventions: box-ersem/docs/muse_ersem_box.md section 3)
+      write(ucpl, '(a)', advance='no') ',forcing_record_d'
+      do m = 1, nmap
+         write(ucpl, '(a)', advance='no') ',exch_'//trim(map_species(m))
+      end do
+      write(ucpl, '(a)') ''
       call write_coupling(0._rk)
       !<--- jsasaki 2026-11-22
       inv = inventories()
-      call MPI_Send(inv, 7, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
+      !---> jsasaki 2026-11-22: review r2 #3: the initialisation ledger: C, N, P, Si transferred from ERSEM's bed state
+      ! (organic matter, calcite, pore-water Si, fauna) against MUSE's initial inventory; the difference is MUSE's analytic
+      ! start (pore water DIC, NO3, NH4, PO4, Fe-bound P, diagnostic bacteria), recorded before the budget baseline
+      tr4 = -1._rk
+      if (.not. have_state) then
+         tr4(1) = q6_c + q7_c + q1_c + max(bl2_c, 0._rk) + y2_c + y4_c
+         tr4(2) = q6_n + q7_n + q1_n + y2_c * bp%f_qn(1) + y4_c * bp%f_qn(2)
+         tr4(3) = q6_p + q7_p + q1_p + y2_c * bp%f_qp(1) + y4_c * bp%f_qp(2)
+         tr4(4) = q6_s + max(si_inv, 0._rk)
+         write(ulog, '(a,4es14.6)') 'initialisation ledger (mmol m-2): C N P Si transferred from ERSEM:', tr4
+         write(ulog, '(a,4es14.6)') 'initialisation ledger (mmol m-2): C N P Si of the MUSE start:       ', inv(1:4)
+         write(ulog, '(a,4es14.6)') 'initialisation ledger (mmol m-2): MUSE analytic start (difference):  ', inv(1:4) - tr4
+      end if
+      call MPI_Send([inv, tr4], 11, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
+      !<--- jsasaki 2026-11-22
       deallocate(v)
 
       allocate(v(len_step()), r(len_reply()))
@@ -198,6 +220,7 @@ contains
          case (tag_step)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_step, comm, st, ierr)
             tsec = v(1); dtd = v(2) / 86400._rk; t0d = tsec / 86400._rk
+            rec_d = v(8 + nmap + ndep) / 86400._rk   ! jsasaki 2026-11-22: review r2 #7
             ! jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock (mmol m-2) is kept when the water height changes
             hw_old = hw
             call set_water_height(v(3))
@@ -217,8 +240,9 @@ contains
             ! shadow water: seawater SO4 and Ca (supply counted), escaped Fe2 back to the bed as Fe(III)
             if (reset_so4) then
                so4sw = 28240._rk * salinity / 35._rk * 1.025_rk
-               so4_in = so4_in + (so4sw - w(iSO4)) * hw; w(iSO4) = so4sw
-               ca_in = ca_in + (calcium_seawater(salinity) - w(iCa)) * hw; w(iCa) = calcium_seawater(salinity)
+               ! jsasaki 2026-11-22: review r2 #5: the supply is the new stock minus the old stock (heights differ)
+               so4_in = so4_in + so4sw * hw - w(iSO4) * hw_old; w(iSO4) = so4sw
+               ca_in = ca_in + calcium_seawater(salinity) * hw - w(iCa) * hw_old; w(iCa) = calcium_seawater(salinity)
             end if
             if (fe_ox .and. w(iFe2) > 0._rk) then
                fe = w(iFe2) * hw                          ! mmol Fe m-2 in the shadow water
@@ -303,6 +327,12 @@ contains
          w(iFe2) * hw
       do m = 1, nres
          write(ucpl_g, '(",",es16.8e3)', advance='no') res_tot(m)
+      end do
+      ! jsasaki 2026-11-22: review r2 #7: forcing record start (d since the run start) and the cumulative exchange of
+      ! every mapped species into the water (mmol m-2; O2 and TA without the Fe2-oxidation debits above)
+      write(ucpl_g, '(",",f12.6)', advance='no') rec_d
+      do m = 1, nmap
+         write(ucpl_g, '(",",es16.8e3)', advance='no') acc(ksp(m)) + acc_plant(ksp(m))
       end do
       write(ucpl_g, '(a)') ''
    end subroutine

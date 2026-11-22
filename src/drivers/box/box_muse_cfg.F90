@@ -23,6 +23,9 @@ module box_muse_cfg
    real(mrk) :: dep_fraction(maxt, maxm) = 0.0_mrk
    ! bed PAR: an interior diagnostic of the host (W m-2) read in the bottom cell; '' = 0
    character(len=64) :: par_diag = 'light_parEIR'
+   ! jsasaki 2026-11-22: review r2 #6: the attenuation coefficient (m-1) that turns the bottom layer's mean PAR into the
+   ! PAR at the sediment surface: E_bed = E_mean x / expm1(x), x = Kd h ('' = use the layer mean)
+   character(len=64) :: kd_diag = 'light_xEPS'
    ! budgets: host conserved quantities and the MUSE element (1 C, 2 N, 3 P, 4 Si, 5 S, 6 Fe, 7 Ca) of each
    character(len=64) :: cq_name(maxq) = ''
    integer :: cq_element(maxq) = 0
@@ -45,7 +48,7 @@ module box_muse_cfg
    real(mrk) :: er_m = 100.0_mrk, er_vcr = 0.02_mrk, er_porosity = 0.75_mrk, er_max_rel = 4.0_mrk
 
    namelist /box_muse/ map_species, map_water, map_delta, map_scale, dep_pool, dep_scale, dep_species, dep_fraction, &
-                       par_diag, cq_name, cq_element, bed_init_file, state_in, state_out, out_dir, reset_so4, &
+                       par_diag, kd_diag, cq_name, cq_element, bed_init_file, state_in, state_out, out_dir, reset_so4, &
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
                        er_max_rel
 
@@ -117,8 +120,9 @@ contains
       len_init = 5 + nmap + noi   ! hw, T, S, PAR, dt_bed, mapped water, initial values
    end function
    integer function len_step()
-      ! t, dt, hw, T, S, PAR, mapped water, harvested deposition, erosion rate
-      len_step = 7 + nmap + ndep
+      ! t, dt, hw, T, S, PAR, mapped water, harvested deposition, erosion rate, forcing record start
+      ! jsasaki 2026-11-22: review r2 #7: + the start time of the forcing record (s since the run start)
+      len_step = 8 + nmap + ndep
    end function
    integer function len_reply()
       ! w(nmap), cumulative exchange acc(nmap), inventories(7), exports(4), Fe-ox O2 and TA (cumulative), nsplit, ok,
