@@ -19,7 +19,8 @@ module box_muse
    private
    public muse_mpi_start, muse_init, muse_step, muse_output, muse_finish, muse_report, muse_extra_diagnostics, &
           muse_mpi_end, muse_clear_receivers, &   ! jsasaki 2026-11-22: review r1 #1
-          muse_preflight                          ! jsasaki 2026-11-22: review r2 #2
+          muse_preflight, &                       ! jsasaki 2026-11-22: review r2 #2
+          muse_mass_bed                           ! jsasaki 2026-11-22: review r4 #6
 
    integer :: comm = MPI_COMM_WORLD, myrank = 0, nproc = 1
    integer :: iwx(maxm) = 0, idx(maxm) = 0, idl(maxm) = 0, jdep(maxm) = 0, idpar = 0, iq(maxq) = 0, edep(maxm) = 0
@@ -126,6 +127,22 @@ contains
       inquire (file=trim(host_output), exist=ex)
       if (ex) call fatal('box_muse', trim(host_output)//' exists: a muse-ersem-box run needs a new run directory')
       noclobber = .true.   ! jsasaki 2026-11-22: review r3 #1: the host NetCDF is created only if absent
+      !---> jsasaki 2026-11-22: review r4 #2: a saved bed is loaded only after its manifest has been verified
+      ! (muse/checkpoint_manifest.py verify writes STATEIN_VERIFIED, holding the verified directory, into the run dir)
+      if (len_trim(state_in) > 0) then
+         block
+            integer :: u, ios
+            character(len=1024) :: vdir
+            open (newunit=u, file='STATEIN_VERIFIED', status='old', action='read', iostat=ios)
+            if (ios /= 0) call fatal('box_muse', 'state_in '//trim(state_in)//' not verified: run '// &
+               'muse/checkpoint_manifest.py verify in the run directory first (no STATEIN_VERIFIED)')
+            read (u, '(a)', iostat=ios) vdir
+            close (u)
+            if (ios /= 0 .or. trim(vdir) /= trim(state_in)) &
+               call fatal('box_muse', 'STATEIN_VERIFIED does not name state_in '//trim(state_in))
+         end block
+      end if
+      !<--- jsasaki 2026-11-22
       do b = 1, nbox
          ! jsasaki 2026-11-22: review r3 #1: + run.log and coupling.csv of every bed rank
          do k = 1, 5
@@ -400,6 +417,13 @@ contains
       call nc(nf90_close(ncid), 'close '//trim(path))
    end subroutine
 
+   ! jsasaki 2026-11-22: review r4 #6: new function: the change of state variable j in the bed steps (domain)
+   real(rk) function muse_mass_bed(j)
+      integer, intent(in) :: j
+      muse_mass_bed = 0.0_rk
+      if (allocated(mass_bed)) muse_mass_bed = mass_bed(j)
+   end function
+
    ! jsasaki 2026-11-22: review r3 #7: new routine: the initialisation ledger per element against the full ERSEM bed of
    ! the init file (src_name x src_weight -> mmol m-2 of element src_elem): source, transferred to MUSE, discarded
    ! (source - transferred), MUSE additions (MUSE start - transferred), net adjustment (MUSE start - source)
@@ -421,9 +445,10 @@ contains
          src(src_elem(i), :) = src(src_elem(i), :) + real(src_weight(i), rk)*a
       end do
       call nc(nf90_close(ncid), 'close '//trim(path))
-      call logmsg('MUSE bed: initialisation ledger against the full ERSEM bed of the init file, per element: source, '// &
-                  'transferred to MUSE, discarded (source - transferred), MUSE additions (start - transferred), '// &
-                  'net adjustment (start - source)')
+      ! jsasaki 2026-11-22: review r4 #5: 'active' = the bed stocks; ERSEM's record of exported N2 is reported below
+      call logmsg('MUSE bed: initialisation ledger against the active ERSEM bed stocks of the init file, per element: '// &
+                  'source, transferred to MUSE, discarded (source - transferred), MUSE additions (start - '// &
+                  'transferred), net adjustment (start - source)')
       do e = 1, 4
          write (line, '(a,a2,a,5es14.6)') 'init_ledger domain ', el(e), ' (mmol)', sum(src(e, :)*area), &
             sum(tr(e, :)*area), sum((src(e, :) - tr(e, :))*area), sum((inv(e, :) - tr(e, :))*area), &
@@ -437,6 +462,28 @@ contains
             call logmsg(trim(line))
          end do
       end do
+      !---> jsasaki 2026-11-22: review r4 #5: ERSEM's total_nitrogen also counts its historical N2 record (ben_nit_G4n);
+      ! it is not a bed stock (the MUSE bed starts without it), so it is reported with the net N adjustment against
+      ! ERSEM's full total_nitrogen aggregate: start - (active source + historical N2)
+      if (len_trim(src_n2_name) > 0) then
+         call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
+         if (nf90_inq_varid(ncid, trim(src_n2_name), iv) /= nf90_noerr) &
+            call fatal('box_muse', 'src_n2_name '//trim(src_n2_name)//' not in '//trim(path))
+         call nc(nf90_get_var(ncid, iv, a), 'read '//trim(src_n2_name))
+         call nc(nf90_close(ncid), 'close '//trim(path))
+         a = real(src_n2_weight, rk)*a
+         call logmsg('MUSE bed: N against ERSEM''s full total_nitrogen: historical N2 record '//trim(src_n2_name)// &
+                     ' (not taken over), full source (active + N2), net adjustment (start - full source)')
+         write (line, '(a,3es14.6)') 'init_ledger_n2 domain (mmol)', sum(a*area), sum((src(2, :) + a)*area), &
+            sum((inv(2, :) - src(2, :) - a)*area)
+         call logmsg(trim(line))
+         do b = 1, nbox
+            write (line, '(a,i3,a,3es14.6)') 'init_ledger_n2 box', b, ' (mmol m-2)', a(b), src(2, b) + a(b), &
+               inv(2, b) - src(2, b) - a(b)
+            call logmsg(trim(line))
+         end do
+      end if
+      !<--- jsasaki 2026-11-22
    end subroutine
 
    subroutine muse_step(t)
@@ -446,6 +493,7 @@ contains
       real(rk), allocatable :: v(:,:), r(:,:)
       real(rk) :: tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), w0(nmap, nbox), dt, amt, dw, de, sc
       real(rk) :: fo0(2), dbed
+      integer :: jt; real(rk) :: c_old   ! jsasaki 2026-11-22: review r4 #7
       dt = t - t_last
       if (dt <= 0.0_rk) return
       ! diagnostics (TA, bed PAR) of the accepted state
@@ -488,13 +536,17 @@ contains
          feox(:, b) = r(2*nmap + 12:2*nmap + 13, b)
          do m = 1, nmap
             ! the host water: a state takes MUSE's value; a diagnostic's change goes to its receiving state
+            jt = merge(idl(m), iwx(m), is_diag(m))       ! jsasaki 2026-11-22: review r4 #7
+            c_old = cc(cell(kb(b), b), jt)                ! jsasaki 2026-11-22: review r4 #7
             if (is_diag(m)) then
                cc(cell(kb(b), b), idl(m)) = cc(cell(kb(b), b), idl(m)) + (r(m, b) - w0(m, b))/map_scale(m)
             else
                cc(cell(kb(b), b), iwx(m)) = r(m, b)/map_scale(m)
             end if
             ! reconciliation 1: water change * height = MUSE's exchange (+ the Fe2 oxidation's O2 and TA in the water)
-            dw = (r(m, b) - w0(m, b))*vol(kb(b), b)/area(b)
+            ! jsasaki 2026-11-22: review r4 #7: the change actually applied to the host state (for TA: its receiver
+            ! O3_bioalk), not the reply
+            dw = (cc(cell(kb(b), b), jt) - c_old)*map_scale(m)*vol(kb(b), b)/area(b)
             de = r(nmap + m, b) - wacc(m, b)
             if (trim(map_species(m)) == 'O2') de = de - (feox(1, b) - fo0(1))
             if (trim(map_species(m)) == 'TA') de = de - (feox(2, b) - fo0(2))

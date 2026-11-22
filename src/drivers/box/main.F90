@@ -41,6 +41,7 @@ program fabm_box
    logical, allocatable :: nrd(:), npd(:)
    logical :: ok
    character(len=512) :: line
+   character(len=16) :: tail   ! jsasaki 2026-11-22: muse-ersem-box review r4 #6: the bed-hook column
 
    allocate(type_box_driver::driver)
    call fabm_initialize_library()
@@ -263,8 +264,13 @@ program fabm_box
    !---> jsasaki 2026-11-22: review r1 #8 #11: boundary terms incl. volume corrections; per-box budgets in the file
    call state_mass(cc, m1)
    call logmsg('mass budget per state variable (domain; interior units*m3, bed/surface units*m2):')
-   call logmsg('  name                      start          end            transport-bnd  transport-res  sinking'// &
-               '        bio')
+   line = '  name                      start          end            transport-bnd  transport-res  sinking'// &
+          '        bio'
+   ! jsasaki 2026-11-22: muse-ersem-box review r4 #6: + the change in the bed steps (harvest and write-back)
+#ifdef BOX_MUSE
+   if (benthic_model == 'muse') line = trim(line)//'            bed-hook'
+#endif
+   call logmsg(trim(line))
    do j = 1, numc
       if (j <= n_int) then
          bnd = sum(tbud_river(:, j)) + sum(tbud_obc_in(:, j)) - sum(tbud_obc_out(:, j)) + sum(tbud_pe(:, j)) + &
@@ -274,11 +280,20 @@ program fabm_box
       else
          write (line, '(2x,a24,2es15.6,30x,2es15.6)') state_label(j), mass_start(j), m1(j), sk_change(j), bio_change(j)
       end if
+      !---> jsasaki 2026-11-22: muse-ersem-box review r4 #6
+#ifdef BOX_MUSE
+      if (benthic_model == 'muse') then
+         write (tail, '(es15.6)') muse_mass_bed(j)
+         line = line(1:116)//tail
+      end if
+#endif
+      !<--- jsasaki 2026-11-22
       call logmsg(trim(line))
    end do
+   ! jsasaki 2026-11-22: muse-ersem-box review r4 #6: the header names the bed_exchange column of the MUSE bed
    if (ncq > 0) then
       call logmsg('conserved quantities (domain, units*m3): start, end, boundary(river+obc_in-obc_out+pe+vcorr), '// &
-                  'transport residual, sinking, bio, surface, bottom, repair')
+                  'transport residual, sinking, bio, surface, bottom, repair (MUSE bed: + bed_exchange)')
       call compute_totals(cc, tot1)
       do q = 1, ncq
          bnd = sum(bud(:, q, it_river)) + sum(bud(:, q, it_obc_in)) - sum(bud(:, q, it_obc_out)) + &
@@ -286,6 +301,14 @@ program fabm_box
          write (line, '(2x,a24,9es13.5)') cq_names(q), bud_total0(q), sum(tot1(:, q)), bnd, &
             sum(bud(:, q, it_transport)) - bnd, sum(bud(:, q, it_sinking)), sum(bud(:, q, it_bio)), &
             sum(bud(:, q, it_surface)), sum(bud(:, q, it_bottom)), sum(bud(:, q, it_repair))
+         !---> jsasaki 2026-11-22: muse-ersem-box review r4 #6: + the bed-step change (column bed_exchange)
+#ifdef BOX_MUSE
+         if (benthic_model == 'muse') then
+            write (tail, '(es13.5)') sum(bud(:, q, it_bed))
+            line = line(1:143)//tail
+         end if
+#endif
+         !<--- jsasaki 2026-11-22
          call logmsg(trim(line))
       end do
    end if

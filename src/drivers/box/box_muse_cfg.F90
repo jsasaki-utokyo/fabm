@@ -35,6 +35,10 @@ module box_muse_cfg
    integer, parameter :: maxsrc = 64
    character(len=64) :: src_name(maxsrc) = ''
    integer :: src_elem(maxsrc) = 0
+   ! jsasaki 2026-11-22: review r4 #5: ERSEM's historical N2 record counted in its total_nitrogen (not a bed stock;
+   ! reported with the net N adjustment against the full aggregate), mmol N m-2 after src_n2_weight
+   character(len=64) :: src_n2_name = ''
+   real(mrk) :: src_n2_weight = 1.0_mrk
    real(mrk) :: src_weight(maxsrc) = 0.0_mrk
    ! budgets: host conserved quantities and the MUSE element (1 C, 2 N, 3 P, 4 Si, 5 S, 6 Fe, 7 Ca) of each
    character(len=64) :: cq_name(maxq) = ''
@@ -59,6 +63,7 @@ module box_muse_cfg
 
    namelist /box_muse/ map_species, map_water, map_delta, map_scale, dep_pool, dep_scale, dep_species, dep_fraction, &
                        par_diag, kd_diag, book_diag, book_cq, book_scale, src_name, src_elem, src_weight, &
+                       src_n2_name, src_n2_weight, &   ! jsasaki 2026-11-22: review r4 #5
                        cq_name, cq_element, bed_init_file, &
                        state_in, state_out, out_dir, reset_so4, &
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
