@@ -29,6 +29,7 @@ module box_fabm
           check_finite_used, benthic_step, report_bio_statistics
    public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
    public rep_mass, rep_cq, sflux_cq, bflux_cq, record_fluxes
+   public rep_box_mass   ! jsasaki 2026-11-22: box-ersem PFT niche budget: per-box repair booking in main
    ! MUSE extension points (design 5.4)
    public bottom_slot, bottom_cell_index, bottom_cell_thickness, bottom_cell_volume, bed_area, interior_index, &
           bottom_cell_value, set_bottom_cell_value
