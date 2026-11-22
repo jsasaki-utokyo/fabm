@@ -12,6 +12,7 @@ module box_muse
    use box_fabm
    use box_muse_cfg
    use box_muse_server, only: muse_server_run
+   use box_muse_recon, only: recon_scale, recon_terms   ! jsasaki 2026-11-22: near-anoxia: floored reconciliation scale
    use box_output, only: bud, it_bed, noclobber   ! jsasaki 2026-11-22: review r3 #3 (bed budget term), #1 (no-clobber)
 
    implicit none
@@ -493,6 +494,7 @@ contains
       real(rk), allocatable :: v(:,:), r(:,:)
       real(rk) :: tot0(nbox, ncq), tot1(nbox, ncq), m0(numc), m1(numc), w0(nmap, nbox), dt, amt, dw, de, sc
       real(rk) :: fo0(2), dbed
+      real(rk) :: cum   ! jsasaki 2026-11-22: near-anoxia: cumulative ledger magnitude for the reconciliation floor
       integer :: jt; real(rk) :: c_old   ! jsasaki 2026-11-22: review r4 #7
       dt = t - t_last
       if (dt <= 0.0_rk) return
@@ -547,10 +549,20 @@ contains
             ! jsasaki 2026-11-22: review r4 #7: the change actually applied to the host state (for TA: its receiver
             ! O3_bioalk), not the reply
             dw = (cc(cell(kb(b), b), jt) - c_old)*map_scale(m)*vol(kb(b), b)/area(b)
-            de = r(nmap + m, b) - wacc(m, b)
-            if (trim(map_species(m)) == 'O2') de = de - (feox(1, b) - fo0(1))
-            if (trim(map_species(m)) == 'TA') de = de - (feox(2, b) - fo0(2))
-            sc = max(abs(r(m, b))*vol(kb(b), b)/area(b), abs(de), tiny(1.0_rk))
+            !---> jsasaki 2026-11-22: near-anoxia (muse_ersem_box.md 9.3; review codex_recon r1): de and the magnitude of
+            ! the ledger operands that form it (box_muse_recon%recon_terms, tested); the scale has a floor at the
+            ! ledger's numerical resolution, so a tiny cell content no longer turns round-off of the cumulative ledger
+            ! into a failure. The allowance is max(check_tol * max(|c| h, |de|), 64 eps cum): the relative test as
+            ! before, never tighter than the ledger resolution
+            if (trim(map_species(m)) == 'O2') then
+               call recon_terms(r(nmap + m, b), wacc(m, b), feox(1, b), fo0(1), de, cum)
+            else if (trim(map_species(m)) == 'TA') then
+               call recon_terms(r(nmap + m, b), wacc(m, b), feox(2, b), fo0(2), de, cum)
+            else
+               call recon_terms(r(nmap + m, b), wacc(m, b), 0.0_rk, 0.0_rk, de, cum)
+            end if
+            sc = recon_scale(abs(r(m, b))*vol(kb(b), b)/area(b), de, cum, real(check_tol, rk))
+            !<--- jsasaki 2026-11-22
             max_res_map = max(max_res_map, abs(dw - de)/sc)
             if (abs(dw - de)/sc > check_tol) then
                write (line, '(a,i0,2a,3es14.6)') 'box ', b, ': mapped water change differs from the MUSE exchange: ', &
