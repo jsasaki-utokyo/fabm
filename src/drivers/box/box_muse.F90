@@ -12,6 +12,7 @@ module box_muse
    use box_fabm
    use box_muse_cfg
    use box_muse_server, only: muse_server_run
+   use box_output, only: bud, it_bed, noclobber   ! jsasaki 2026-11-22: review r3 #3 (bed budget term), #1 (no-clobber)
 
    implicit none
 
@@ -33,6 +34,7 @@ module box_muse
    integer :: nsplit_max = 0
    integer :: ires(maxm) = 0
    integer :: idkd = 0   ! jsasaki 2026-11-22: review r2 #6
+   integer :: iqbook = 0   ! jsasaki 2026-11-22: review r3 #5: the conserved quantity of the booked diagnostic
    real(rk) :: res_sum(maxm) = 0.0_rk           ! resuspended, domain (mmol)
    character(len=512) :: line
 
@@ -92,6 +94,7 @@ contains
       if (any(names == 'all')) return
       if (len_trim(par_diag) > 0) call add(par_diag)
       if (len_trim(kd_diag) > 0) call add(kd_diag)   ! jsasaki 2026-11-22: review r2 #6
+      if (len_trim(book_diag) > 0) call add(book_diag)   ! jsasaki 2026-11-22: review r3 #5
       do m = 1, nmap
          call add(map_water(m))     ! a state name is ignored by the diagnostic selection
       end do
@@ -122,14 +125,18 @@ contains
       if (.not. ok) call fatal('box_muse', trim(msg))
       inquire (file=trim(host_output), exist=ex)
       if (ex) call fatal('box_muse', trim(host_output)//' exists: a muse-ersem-box run needs a new run directory')
+      noclobber = .true.   ! jsasaki 2026-11-22: review r3 #1: the host NetCDF is created only if absent
       do b = 1, nbox
-         do k = 1, 3
+         ! jsasaki 2026-11-22: review r3 #1: + run.log and coupling.csv of every bed rank
+         do k = 1, 5
             select case (k)
             case (1); write (f, '(a,"/box_",i3.3,"/flux.csv")') trim(out_dir), b
             case (2); write (f, '(a,"/box_",i3.3,".state")') trim(state_out), b
             case (3); write (f, '(a,"/box_",i3.3,".shadow")') trim(state_out), b
+            case (4); write (f, '(a,"/box_",i3.3,"/run.log")') trim(out_dir), b
+            case (5); write (f, '(a,"/box_",i3.3,"/coupling.csv")') trim(out_dir), b
             end select
-            if (k > 1 .and. len_trim(state_out) == 0) cycle
+            if ((k == 2 .or. k == 3) .and. len_trim(state_out) == 0) cycle
             inquire (file=trim(f), exist=ex)
             if (ex) call fatal('box_muse', trim(f)//' exists: a muse-ersem-box run needs a new run directory')
          end do
@@ -228,6 +235,21 @@ contains
             if (idkd == 0) call fatal('box_muse', 'no host diagnostic '//trim(kd_diag))
          end if
       end if
+      !---> jsasaki 2026-11-22: review r3 #5: the booked interior diagnostic and its conserved quantity
+      if (len_trim(book_diag) > 0) then
+         idiag_book = diag_index(book_diag)
+         if (idiag_book == 0) call fatal('box_muse', 'no host diagnostic '//trim(book_diag))
+         iqbook = 0
+         do j = 1, ncq
+            if (cq_names(j) == book_cq) iqbook = j
+         end do
+         if (iqbook == 0) call fatal('box_muse', 'book_cq: no conserved quantity '//trim(book_cq))
+         book_rate_scale = book_scale
+         allocate(book_acc(nbox), book_cum(nbox))
+         book_acc = 0.0_rk; book_cum = 0.0_rk
+         if (.not. record_fluxes) call fatal('box_muse', 'book_diag needs output_budgets = .true.')
+      end if
+      !<--- jsasaki 2026-11-22
       do q = 1, ncqm
          iq(q) = 0
          do j = 1, ncq
@@ -280,6 +302,9 @@ contains
             call logmsg(trim(line))
          end do
          if (len_trim(bed_init_file) > 0) call report_untransferred(bed_init_file)
+         ! jsasaki 2026-11-22: review r3 #7: the net adjustment against the full ERSEM bed, per element
+         if (len_trim(bed_init_file) > 0 .and. any(len_trim(src_name) > 0)) &
+            call report_source_ledger(bed_init_file, tr, bed_inv)
       end if
       !<--- jsasaki 2026-11-22
       bed_inv0 = bed_inv
@@ -375,6 +400,45 @@ contains
       call nc(nf90_close(ncid), 'close '//trim(path))
    end subroutine
 
+   ! jsasaki 2026-11-22: review r3 #7: new routine: the initialisation ledger per element against the full ERSEM bed of
+   ! the init file (src_name x src_weight -> mmol m-2 of element src_elem): source, transferred to MUSE, discarded
+   ! (source - transferred), MUSE additions (MUSE start - transferred), net adjustment (MUSE start - source)
+   subroutine report_source_ledger(path, tr, inv)
+      character(len=*), intent(in) :: path
+      real(rk),         intent(in) :: tr(4, nbox), inv(7, nbox)
+      character(len=2), parameter :: el(4) = ['C ', 'N ', 'P ', 'Si']
+      integer :: ncid, iv, i, e, b
+      real(rk) :: a(nbox), src(4, nbox)
+      src = 0.0_rk
+      call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
+      do i = 1, maxsrc
+         if (len_trim(src_name(i)) == 0) cycle
+         if (src_elem(i) < 1 .or. src_elem(i) > 4) &
+            call fatal('box_muse', 'src_elem of '//trim(src_name(i))//' not in 1..4')
+         if (nf90_inq_varid(ncid, trim(src_name(i)), iv) /= nf90_noerr) &
+            call fatal('box_muse', 'src_name '//trim(src_name(i))//' not in '//trim(path))
+         call nc(nf90_get_var(ncid, iv, a), 'read '//trim(src_name(i)))
+         src(src_elem(i), :) = src(src_elem(i), :) + real(src_weight(i), rk)*a
+      end do
+      call nc(nf90_close(ncid), 'close '//trim(path))
+      call logmsg('MUSE bed: initialisation ledger against the full ERSEM bed of the init file, per element: source, '// &
+                  'transferred to MUSE, discarded (source - transferred), MUSE additions (start - transferred), '// &
+                  'net adjustment (start - source)')
+      do e = 1, 4
+         write (line, '(a,a2,a,5es14.6)') 'init_ledger domain ', el(e), ' (mmol)', sum(src(e, :)*area), &
+            sum(tr(e, :)*area), sum((src(e, :) - tr(e, :))*area), sum((inv(e, :) - tr(e, :))*area), &
+            sum((inv(e, :) - src(e, :))*area)
+         call logmsg(trim(line))
+      end do
+      do b = 1, nbox
+         do e = 1, 4
+            write (line, '(a,i3,1x,a2,a,5es14.6)') 'init_ledger box', b, el(e), ' (mmol m-2)', src(e, b), tr(e, b), &
+               src(e, b) - tr(e, b), inv(e, b) - tr(e, b), inv(e, b) - src(e, b)
+            call logmsg(trim(line))
+         end do
+      end do
+   end subroutine
+
    subroutine muse_step(t)
       ! one bed step from t_last to t (s, model time), for every box
       real(rk), intent(in) :: t
@@ -455,6 +519,7 @@ contains
       call compute_totals(cc, tot1)
       call state_mass(cc, m1)
       bud_bed = bud_bed + (tot1 - tot0)
+      if (allocated(bud)) bud(:, :, it_bed) = bud_bed   ! jsasaki 2026-11-22: review r3 #3
       mass_bed = mass_bed + (m1 - m0)
       ! reconciliation 2: host total + bed inventory (+ N2 removed) unchanged across the step, per box and quantity
       do q = 1, ncqm
@@ -534,6 +599,7 @@ contains
       real(rk), intent(in) :: bnd_all(ncq), sfc_all(ncq), rep_all(ncq)
       integer :: q, e
       real(rk) :: b0, b1, start, res
+      real(rk) :: bk   ! jsasaki 2026-11-22: review r3 #5
       write (line, '(a,i0,a,es10.3,a,es10.3,a,i0)') 'MUSE bed: ', n_bed_steps, ' bed steps; per-step reconciliation, '// &
          'largest relative mismatch: mapped water ', max_res_map, ', conserved quantities ', max_res_cq, &
          '; largest MUSE split count ', nsplit_max
@@ -565,15 +631,18 @@ contains
       ! interior source of the pelagic processes, which is zero for P and Si and for C beside air-sea, and for N is
       ! the pelagic denitrification (not booked by ERSEM)
       call logmsg('MUSE bed: independent closure (domain, units*m3): host+bed change, boundary, surface, repair, '// &
-                  'remainder = interior net source, remainder relative to the start total')
+                  'booked interior source, remainder, remainder relative to the start total')
+      ! jsasaki 2026-11-22: review r3 #5: + the booked interior diagnostic (e.g. pelagic denitrification for N)
       do q = 1, ncqm
          e = cq_element(q)
          b0 = sum(bed_inv0(e, :)*area)
          b1 = sum(bed_cur_all_e(e)*area)
          start = tot_start(iq(q))
-         res = (tot_end(iq(q)) + b1) - (start + b0) - bnd_all(iq(q)) - sfc_all(iq(q)) - rep_all(iq(q))
-         write (line, '(a,a24,6es14.6)') 'independent ', cq_name(q), (tot_end(iq(q)) + b1) - (start + b0), &
-            bnd_all(iq(q)), sfc_all(iq(q)), rep_all(iq(q)), res, res/max(abs(start + b0), tiny(1.0_rk))
+         bk = 0.0_rk
+         if (iqbook > 0 .and. iqbook == iq(q)) bk = sum(book_cum)
+         res = (tot_end(iq(q)) + b1) - (start + b0) - bnd_all(iq(q)) - sfc_all(iq(q)) - rep_all(iq(q)) - bk
+         write (line, '(a,a24,7es14.6)') 'independent ', cq_name(q), (tot_end(iq(q)) + b1) - (start + b0), &
+            bnd_all(iq(q)), sfc_all(iq(q)), rep_all(iq(q)), bk, res, res/max(abs(start + b0), tiny(1.0_rk))
          call logmsg(trim(line))
       end do
       !<--- jsasaki 2026-11-22

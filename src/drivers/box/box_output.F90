@@ -13,13 +13,27 @@ module box_output
    !---> jsasaki 2026-11-22: review r1 #11: budget terms per box and conserved quantity; domain = sum over boxes
    public bud, bud_total0, nterm, term_names, it_river, it_obc_in, it_obc_out, it_pe, it_vcorr, it_transport, &
           it_sinking, it_bio, it_surface, it_bottom, it_repair, it_exchange
+   !---> jsasaki 2026-11-22: muse-ersem-box review r3 #3: with the MUSE bed (BOX_MUSE build) a 13th term, the change of
+   ! the host totals in the bed steps (water + receivers -> bed, negative = into the bed); the default build keeps 12
+   public noclobber   ! jsasaki 2026-11-22: review r3 #1
+#ifdef BOX_MUSE
+   public it_bed
+   integer, parameter :: nterm = 13
+   integer, parameter :: it_bed = 13
+#else
    integer, parameter :: nterm = 12   ! jsasaki 2026-11-22: review r2 #4: + exchange (internal link transfers)
+#endif
+   !<--- jsasaki 2026-11-22
    integer, parameter :: it_river = 1, it_obc_in = 2, it_obc_out = 3, it_pe = 4, it_vcorr = 5, it_transport = 6, &
                          it_sinking = 7, it_bio = 8, it_surface = 9, it_bottom = 10, it_repair = 11, &
                          it_exchange = 12
    character(len=16), parameter :: term_names(nterm) = [character(len=16) :: 'river', 'obc_in', 'obc_out', 'pe', &
       'vcorr', 'transport_change', 'sinking_change', 'bio_change', 'surface_flux', 'bottom_flux', 'repair', &
+#ifdef BOX_MUSE
+      'exchange', 'bed_exchange']   ! jsasaki 2026-11-22: muse-ersem-box review r3 #3
+#else
       'exchange']
+#endif
    character(len=128), parameter :: term_long(nterm) = [character(len=128) :: 'cumulative river input', &
       'cumulative open-boundary inflow', 'cumulative open-boundary outflow', &
       'cumulative P-E input (no_precipitation_dilution)', &
@@ -29,9 +43,17 @@ module box_output
       'cumulative net surface source (stage-weighted rates of accepted steps)', &
       'cumulative net bottom source incl. pelagic exchange (stage-weighted rates of accepted steps)', &
       'cumulative signed amount created by repairs', &
+#ifdef BOX_MUSE
+      'cumulative signed internal link transfer into the box (sums to zero over the domain)', &
+      'cumulative change of water + receivers in the MUSE bed steps (negative = into the bed)']   ! jsasaki 2026-11-22: review r3 #3
+#else
       'cumulative signed internal link transfer into the box (sums to zero over the domain)']
+#endif
    integer, allocatable :: v_cq_box(:), v_cq_tot(:), v_dom(:,:), v_box(:,:)
    logical :: budgets = .true.
+   ! jsasaki 2026-11-22: muse-ersem-box review r3 #1: create the NetCDF output only if it does not exist (set by the
+   ! MUSE preflight; the default build keeps overwriting)
+   logical :: noclobber = .false.
    real(rk), allocatable :: bud(:,:,:)      ! (nbox, ncq, nterm), units of the quantity * m3
    real(rk), allocatable :: bud_total0(:)   ! (ncq) domain totals at the start
    !<--- jsasaki 2026-11-22
@@ -69,7 +91,9 @@ contains
       integer :: v_area, v_kbot
 
       budgets = with_budgets
-      call check(nf90_create(path, ior(nf90_clobber, nf90_netcdf4), ncid), 'create '//trim(path))
+      ! jsasaki 2026-11-22: review r3 #1: no-clobber creation with the MUSE bed
+      call check(nf90_create(path, ior(merge(nf90_noclobber, nf90_clobber, noclobber), nf90_netcdf4), ncid), &
+                 'create '//trim(path))
       call check(nf90_def_dim(ncid, 'layer', nlayer, d_layer), 'dim layer')
       call check(nf90_def_dim(ncid, 'box', nbox, d_box), 'dim box')
       call check(nf90_def_dim(ncid, 'time', nf90_unlimited, d_time), 'dim time')

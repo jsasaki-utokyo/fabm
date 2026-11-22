@@ -104,7 +104,7 @@ contains
       out_dir = bdir
       call execute_command_line('mkdir -p "'//trim(bdir)//'"', exitstat=ios)
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir))
-      open(newunit=ulog, file=trim(bdir)//'/run.log', status='replace', iostat=ios)
+      open(newunit=ulog, file=trim(bdir)//'/run.log', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
       if (ios /= 0) call die('box_muse server: cannot open '//trim(bdir)//'/run.log')
 
       ! the initial bed: a state of an earlier run, or ERSEM's benthic state of this box (values < 0: keep the namelist)
@@ -170,14 +170,14 @@ contains
          w(ksp(m)) = v(5 + m)
       end do
       call reset_budgets(inv0x)
-      open(newunit=uflux, file=trim(bdir)//'/flux.csv', status='replace', iostat=ios)
+      open(newunit=uflux, file=trim(bdir)//'/flux.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/flux.csv')
       call write_flux_header()
       acc = 0._rk; acc_last = 0._rk; t_d = 0._rk; t_out_last = 0._rk
       call write_flux(0._rk, .true.)
       !---> jsasaki 2026-11-22: review r1 #9: flux.csv holds MUSE's sediment-interface fluxes and the end-of-bed-step
       ! state; the coupling's own transfers (shadow water, Fe2 oxidation in the water, resuspension) are in coupling.csv
-      open(newunit=ucpl, file=trim(bdir)//'/coupling.csv', status='replace', iostat=ios)
+      open(newunit=ucpl, file=trim(bdir)//'/coupling.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/coupling.csv')
       ucpl_g = ucpl
       write(ucpl, '(a)', advance='no') 'time_d,hw_m,N2_removed_N,SO4_supplied_S,Ca_supplied,Fe2_to_Fe3,Fe2ox_O2_debit,'// &

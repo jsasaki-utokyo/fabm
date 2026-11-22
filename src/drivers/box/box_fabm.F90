@@ -71,6 +71,13 @@ module box_fabm
    real(rk), allocatable :: sflux_cq(:,:), bflux_cq(:,:)       ! (nbox, ncq), accepted trials only
    real(rk), allocatable :: sflux_acc(:,:), bflux_acc(:,:)     ! (nbox, ncq), the current trial
    logical :: record_fluxes = .false.
+   !---> jsasaki 2026-11-22: muse-ersem-box review r3 #5: an interior diagnostic booked over the accepted stages like the
+   ! interface fluxes (e.g. ERSEM's pelagic denitrification B1_fdenit as a nitrogen sink): book_cum(b) = integral of
+   ! book_rate_scale x sum(V x diagnostic) dt over the accepted trials; off (idiag_book = 0) by default
+   integer, public :: idiag_book = 0
+   real(rk), public :: book_rate_scale = 0.0_rk
+   real(rk), allocatable, public :: book_acc(:), book_cum(:)
+   !<--- jsasaki 2026-11-22
    ! stage bookkeeping of the explicit schemes (Euler, midpoint RK2, classical RK4 of the GOTM template)
    logical  :: in_step = .false., stage_bad = .false.
    integer  :: stage = 0
@@ -371,6 +378,17 @@ contains
          rhs(k0:nlayer, b, 1:n_int) = rhs(k0:nlayer, b, 1:n_int) + dy(1:n, :)
       end do
       call model%finalize_outputs()
+      !---> jsasaki 2026-11-22: muse-ersem-box review r3 #5: the booked interior diagnostic of this stage
+      if (idiag_book > 0 .and. record_fluxes .and. in_step) then
+         block
+            real(rk), pointer :: pd(:,:)
+            pd => model%get_interior_diagnostic_data(idiag_book)
+            do b = 1, nbox
+               book_acc(b) = book_acc(b) + wst*book_rate_scale*sum(vol(kb(b):nlayer, b)*pd(kb(b):nlayer, b))
+            end do
+         end block
+      end if
+      !<--- jsasaki 2026-11-22
    end subroutine rhs_impl
    !<--- jsasaki 2026-11-22
 
@@ -564,6 +582,7 @@ contains
       if (record_fluxes) then
          sflux_acc = 0.0_rk
          bflux_acc = 0.0_rk
+         if (idiag_book > 0) book_acc = 0.0_rk   ! jsasaki 2026-11-22: muse-ersem-box review r3 #5
       end if
       call ode_solver(ode, numc, ncell-1, h, cc, get_rhs, get_ppdd)
       in_step = .false.
@@ -597,6 +616,7 @@ contains
       if (record_fluxes) then
          sflux_cq = sflux_cq + h*sflux_acc
          bflux_cq = bflux_cq + h*bflux_acc
+         if (idiag_book > 0) book_cum = book_cum + h*book_acc   ! jsasaki 2026-11-22: muse-ersem-box review r3 #5
       end if
    end subroutine
 
