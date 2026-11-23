@@ -13,7 +13,8 @@ module box_muse_server
    use box_muse_cfg, only: mrk, maxm, maxt, tag_init, tag_step, tag_out, tag_fin, tag_reply, read_muse_cfg, &
                            map_species, dep_species, dep_fraction, state_in, state_out, cfg_out_dir => out_dir, &
                            reset_so4, remove_n2, fe_ox, nmap, ndep, noi, oi_name, len_init, len_step, len_reply, &
-                           res_species, er_max_rel, nres
+                           res_species, er_max_rel, nres, &
+                           book_so4, off_blk, nblk   ! jsasaki 2026-11-23: sulfur_unification.md 4.3
    use muse_engine
 
    implicit none
@@ -27,6 +28,7 @@ module box_muse_server
    real(rk) :: rec_d = 0._rk   ! jsasaki 2026-11-22: review r2 #7: start of the forcing record of the last bed step (d)
    real(rk) :: dep_base0(64) = 0._rk, inv0x(7) = 0._rk
    real(rk) :: n2_out = 0._rk, so4_in = 0._rk, ca_in = 0._rk, fe_back = 0._rk, feox_o2 = 0._rk, feox_ta = 0._rk
+   real(rk) :: so4_acc_prev = 0._rk   ! jsasaki 2026-11-23: acc(iSO4) at the end of the previous bed step (book_so4)
 
 contains
 
@@ -174,6 +176,7 @@ contains
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/flux.csv')
       call write_flux_header()
       acc = 0._rk; acc_last = 0._rk; t_d = 0._rk; t_out_last = 0._rk
+      so4_acc_prev = 0._rk   ! jsasaki 2026-11-23
       call write_flux(0._rk, .true.)
       !---> jsasaki 2026-11-22: review r1 #9: flux.csv holds MUSE's sediment-interface fluxes and the end-of-bed-step
       ! state; the coupling's own transfers (shadow water, Fe2 oxidation in the water, resuspension) are in coupling.csv
@@ -279,6 +282,15 @@ contains
             r(2*nmap + 14) = real(nsplit_used, rk)
             r(2*nmap + 15) = merge(1._rk, 0._rk, all(abs(c) <= huge(1._rk)) .and. all(abs(w) <= huge(1._rk)))
             r(2*nmap + 16:2*nmap + 15 + nres) = ores(1:nres)
+            !---> jsasaki 2026-11-23: the boundary block (sulfur_unification.md 4.3; bed_spinup.md 5.7): so4_book = this
+            ! step's increment of the engine's sulfate interface export (positive bed -> water, mmol S m-2) when book_so4
+            ! is set; ext_in and bur reserved for the bed spin-up design (zero here)
+            r(off_blk() + 1:off_blk() + nblk) = 0._rk
+            if (len_trim(book_so4) > 0) then
+               r(off_blk() + 1) = (acc(iSO4) + acc_plant(iSO4)) - so4_acc_prev
+               so4_acc_prev = acc(iSO4) + acc_plant(iSO4)
+            end if
+            !<--- jsasaki 2026-11-23
             res_tot(1:nres) = res_tot(1:nres) + ores(1:nres)
             call MPI_Send(r, len_reply(), MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
          case (tag_out)

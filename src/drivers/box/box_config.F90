@@ -58,6 +58,9 @@ module box_config
    ! interior states (default none = off): column inventory and the exclusive per-step increments, per output interval
    character(len=128) :: budget_states(maxlist) = ''
    character(len=pathlen) :: budget_file = 'box_budget.csv'
+   ! jsasaki 2026-11-23: TB-FVCOM box-ersem/docs/sulfur_unification.md G3: test-only trace of every FABM trial (time, h,
+   ! all interior states of layers 1 and 15 of box 1 before and after); '' = off
+   character(len=pathlen) :: gate_trace = ''
 
    real(rk) :: t_start = 0.0_rk, t_stop = 0.0_rk   ! model time (s since reference)
 
@@ -76,7 +79,8 @@ contains
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
       ! jsasaki 2026-11-22: box-ersem PFT niche tests: budget_states, budget_file
       namelist /box_output/ output_file, output_interval, output_diagnostics, output_budgets, output_sync_every, &
-                            budget_states, budget_file
+                            budget_states, budget_file, &
+                            gate_trace   ! jsasaki 2026-11-23: sulfur_unification.md G3
 
       inquire (file=path, exist=exists)
       if (.not. exists) call fatal('read_config', 'configuration file '//trim(path)//' not found')

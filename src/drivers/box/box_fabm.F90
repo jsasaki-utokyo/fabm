@@ -17,8 +17,9 @@
 module box_fabm
 
    use fabm
-   use fabm_types, only: output_none, type_model_list_node
+   use fabm_types, only: output_none, type_model_list_node, type_global_standard_variable   ! jsasaki 2026-11-23: + box_step_length
    use box_shared
+   use box_config, only: gate_trace   ! jsasaki 2026-11-23: sulfur_unification.md G3
 
    implicit none
 
@@ -41,6 +42,10 @@ module box_fabm
    real(rk), allocatable :: w_int(:,:), w_bt(:,:), w_sf(:,:)   ! conserved-quantity weights (ncq, n)
    character(len=64), allocatable :: cq_names(:), cq_units(:)
    real(rk), target :: yearday = 0.0_rk, days_in_year = 365.0_rk, calendar_year = 1970.0_rk
+   ! jsasaki 2026-11-23: sulfur_unification.md 4.2: the length (s) of the trial being evaluated, 0 outside a trial;
+   ! linked only when a model requests the scalar 'box_step_length' (ERSEM sulfur_cycle isw_law = 1)
+   real(rk), target :: box_step_len = 0.0_rk
+   integer :: utrace = -1   ! jsasaki 2026-11-23: G3 gate trace unit (-1 = not open)
    real(rk) :: t_model = 0.0_rk
    real(rk) :: t_step = 0.0_rk
    integer(kind=8), public :: n_rhs_evals = 0
@@ -197,6 +202,16 @@ contains
                model%horizontal_diagnostic_variables(i)%save = .true.
          end if
       end do
+
+      !---> jsasaki 2026-11-23: sulfur_unification.md 4.2: the host step length for models that integrate their own
+      ! stiff terms over the step (ERSEM sulfur_cycle isw_law = 1); explicit Euler only (the extents are the step's)
+      sid = model%get_scalar_variable_id(type_global_standard_variable(name='box_step_length', units='s'))
+      if (associated(sid%variable)) then
+         if (ode_method /= 1) call fatal('init_fabm', 'box_step_length (sulfur isw_law = 1) needs ode_method = 1')
+         call model%link_scalar(sid, box_step_len)
+         call logmsg('  host step length linked: box_step_length')
+      end if
+      !<--- jsasaki 2026-11-23
 
       call model%start()
 
@@ -585,12 +600,46 @@ contains
          bflux_acc = 0.0_rk
          if (idiag_book > 0) book_acc = 0.0_rk   ! jsasaki 2026-11-22: muse-ersem-box review r3 #5
       end if
+      if (len_trim(gate_trace) > 0) call trace_trial(t0, h, 0)   ! jsasaki 2026-11-23: G3 trace, pre-state
+      box_step_len = h   ! jsasaki 2026-11-23: sulfur_unification.md 4.2
       call ode_solver(ode, numc, ncell-1, h, cc, get_rhs, get_ppdd)
+      box_step_len = 0.0_rk   ! jsasaki 2026-11-23
+      if (len_trim(gate_trace) > 0) call trace_trial(t0, h, 1)   ! jsasaki 2026-11-23: G3 trace, post-state
       in_step = .false.
       if (stage /= size(stage_offset) .and. .not. stage_bad) call fatal('one_step', 'unexpected number of stages')
       call fill_unused(cc)
       call link_state_global()
    end subroutine
+
+   !---> jsasaki 2026-11-23: TB-FVCOM box-ersem/docs/sulfur_unification.md G3: test-only trace of every FABM trial:
+   ! one line per trial and phase (0 = before, 1 = after): t0, h, phase, then all interior states of the bottom and
+   ! surface slots of box 1. A trial whose successor starts from the same time and the same pre-state was rejected.
+   subroutine trace_trial(t0, h, phase)
+      real(rk), intent(in) :: t0, h
+      integer, intent(in) :: phase
+      integer :: j, ios
+      if (utrace < 0) then
+         open(newunit=utrace, file=trim(gate_trace), status='new', action='write', iostat=ios)
+         if (ios /= 0) call fatal('trace_trial', 'cannot create '//trim(gate_trace))
+         write(utrace, '(a)', advance='no') 't0,h,phase'
+         do j = 1, n_int
+            write(utrace, '(a)', advance='no') ',bot_'//trim(model%interior_state_variables(j)%name)
+         end do
+         do j = 1, n_int
+            write(utrace, '(a)', advance='no') ',sfc_'//trim(model%interior_state_variables(j)%name)
+         end do
+         write(utrace, '(a)') ''
+      end if
+      write(utrace, '(es25.17,",",es25.17,",",i1)', advance='no') t0, h, phase
+      do j = 1, n_int
+         write(utrace, '(",",es25.17)', advance='no') cc(cell(kb(1), 1), j)
+      end do
+      do j = 1, n_int
+         write(utrace, '(",",es25.17)', advance='no') cc(cell(nlayer, 1), j)
+      end do
+      write(utrace, '(a)') ''
+   end subroutine
+   !<--- jsasaki 2026-11-23
 
    subroutine set_scheme(m)
       ! jsasaki 2026-11-22: review r2 #1: scheme and its stage times/weights (switched for the Euler fallback)

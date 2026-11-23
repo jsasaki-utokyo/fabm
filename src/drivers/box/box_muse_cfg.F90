@@ -60,6 +60,13 @@ module box_muse_cfg
    character(len=64) :: res_water(maxm) = ''
    real(mrk) :: res_scale(maxm) = 1.0_mrk
    real(mrk) :: er_m = 100.0_mrk, er_vcr = 0.02_mrk, er_porosity = 0.75_mrk, er_max_rel = 4.0_mrk
+   ! jsasaki 2026-11-23: TB-FVCOM box-ersem/docs/sulfur_unification.md section 5: the host interior state that receives the
+   ! bed's per-step sulfate interface increment acc(iSO4) (mmol S m-2 / cell height), e.g. 'pel_sulfur_SO4a'; '' = legacy
+   character(len=64) :: book_so4 = ''
+   ! jsasaki 2026-11-23: one fixed boundary block at the end of every bed reply, shared with the bed spin-up design
+   ! (box-ersem/docs/bed_spinup.md section 5.7): so4_book, ext_in(1:7), bur(1:7) (mmol m-2 per step; elements C, N,
+   ! P, Si, S, Fe, Ca); zero when the features are off
+   integer, parameter :: nblk = 15
 
    namelist /box_muse/ map_species, map_water, map_delta, map_scale, dep_pool, dep_scale, dep_species, dep_fraction, &
                        par_diag, kd_diag, book_diag, book_cq, book_scale, src_name, src_elem, src_weight, &
@@ -67,7 +74,8 @@ module box_muse_cfg
                        cq_name, cq_element, bed_init_file, &
                        state_in, state_out, out_dir, reset_so4, &
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
-                       er_max_rel
+                       er_max_rel, &
+                       book_so4   ! jsasaki 2026-11-23: sulfur_unification.md section 5
 
    integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
 
@@ -128,6 +136,11 @@ contains
          msg = 'box_muse: cq_element must be 1..7'
          return
       end if
+      ! jsasaki 2026-11-23: sulfur_unification.md 4.3: the sulfate booking needs the shadow reset and an unmapped SO4
+      if (len_trim(book_so4) > 0 .and. (.not. reset_so4 .or. any(map_species(1:nmap) == 'SO4'))) then
+         msg = 'box_muse: book_so4 needs reset_so4 = .true. and SO4 absent from map_species'
+         return
+      end if
       ok = .true.
       msg = ''
    end subroutine
@@ -144,7 +157,13 @@ contains
    integer function len_reply()
       ! w(nmap), cumulative exchange acc(nmap), inventories(7), exports(4), Fe-ox O2 and TA (cumulative), nsplit, ok,
       ! resuspended amounts of this step (nres, mmol m-2)
-      len_reply = 2*nmap + 7 + 4 + 2 + 2 + nres
+      ! jsasaki 2026-11-23: + the boundary block (nblk; sulfur_unification.md 4.3, bed_spinup.md 5.7)
+      len_reply = 2*nmap + 7 + 4 + 2 + 2 + nres + nblk
+   end function
+   ! jsasaki 2026-11-23: offset of the boundary block in the reply (so4_book at off_blk() + 1, ext_in at + 2..8, bur at
+   ! + 9..15)
+   integer function off_blk()
+      off_blk = 2*nmap + 15 + nres
    end function
 
 end module box_muse_cfg

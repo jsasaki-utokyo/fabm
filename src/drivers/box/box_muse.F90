@@ -37,6 +37,12 @@ module box_muse
    integer :: ires(maxm) = 0
    integer :: idkd = 0   ! jsasaki 2026-11-22: review r2 #6
    integer :: iqbook = 0   ! jsasaki 2026-11-22: review r3 #5: the conserved quantity of the booked diagnostic
+   !---> jsasaki 2026-11-23: the reply's boundary block (sulfur_unification.md 4.3; bed_spinup.md 5.7)
+   integer :: iso4b = 0                         ! host state receiving so4_book (book_so4)
+   real(rk), allocatable :: bnd_cum(:,:)        ! (7, nbox) booked bed boundary ext_in - bur, cumulative (mmol m-2)
+   real(rk), allocatable :: bnd_last(:,:)       ! (7, nbox) the same, of the current bed step
+   real(rk) :: so4_book_sum = 0.0_rk            ! domain sulfate booked into the host (mmol S)
+   !<--- jsasaki 2026-11-23
    real(rk) :: res_sum(maxm) = 0.0_rk           ! resuspended, domain (mmol)
    character(len=512) :: line
 
@@ -276,6 +282,20 @@ contains
          if (iq(q) == 0) call fatal('box_muse', 'no conserved quantity '//trim(cq_name(q)))
       end do
 
+      !---> jsasaki 2026-11-23: sulfur_unification.md 4.3: the sulfate booking is all or nothing: book_so4 names a host
+      ! interior state and total_reactive_sulfur is reconciled on element 5; a reactive-sulfur quantity without the
+      ! booking (or the reverse) is a partial staging
+      iso4b = 0
+      if (len_trim(book_so4) > 0) then
+         iso4b = interior_index(book_so4)
+         if (iso4b == 0) call fatal('box_muse', 'book_so4: '//trim(book_so4)//' is not a host interior state')
+         if (.not. any(cq_name(1:ncqm) == 'total_reactive_sulfur' .and. cq_element(1:ncqm) == 5)) &
+            call fatal('box_muse', 'book_so4 needs cq_name total_reactive_sulfur with cq_element 5')
+      else if (any(cq_names(1:ncq) == 'total_reactive_sulfur')) then
+         call fatal('box_muse', 'the host has total_reactive_sulfur (isw_law = 1) but book_so4 is empty')
+      end if
+      !<--- jsasaki 2026-11-23
+
       ! per-box initial bed from ERSEM's benthic state (or the namelist values)
       allocate(oi(noi, nbox))
       oi = -1.0_rk
@@ -284,6 +304,7 @@ contains
       allocate(bed_inv(7, nbox), bed_inv0(7, nbox), bed_exp(4, nbox), wacc(nmap, nbox), feox(2, nbox))
       allocate(bud_bed(nbox, ncq), mass_bed(numc))
       bed_exp = 0.0_rk; wacc = 0.0_rk; feox = 0.0_rk; bud_bed = 0.0_rk; mass_bed = 0.0_rk
+      allocate(bnd_cum(7, nbox), bnd_last(7, nbox)); bnd_cum = 0.0_rk; bnd_last = 0.0_rk   ! jsasaki 2026-11-23
       allocate(v(len_init()))
       do b = 1, nbox
          hdr = [b, merge(1, 0, len_trim(state_in) > 0)]
@@ -579,6 +600,11 @@ contains
             res_sum(m) = res_sum(m) + r(2*nmap + 15 + m, b)*area(b)
          end do
          bed_exp(:, b) = r(2*nmap + 8:2*nmap + 11, b)
+         !---> jsasaki 2026-11-23: the boundary block (one booking routine; sulfur_unification.md 4.3, bed_spinup.md
+         ! 5.7): so4_book into the receiving state of the bottom cell (mmol S m-2 / cell height), ext_in - bur into the
+         ! bed boundary account (zero until the bed spin-up design fills them); before the reconciliation below
+         call book_block(b, r(off_blk() + 1:off_blk() + nblk, b))
+         !<--- jsasaki 2026-11-23
       end do
       call compute_totals(cc, tot1)
       call state_mass(cc, m1)
@@ -590,6 +616,7 @@ contains
          e = cq_element(q)
          do b = 1, nbox
             dbed = bed_total(e, b) - bed_prev(e, b)
+            dbed = dbed - bnd_step(e, b)   ! jsasaki 2026-11-23: booked bed boundary (ext_in - bur), zero when off
             sc = max(abs(tot0(b, iq(q))), abs(bed_total(e, b)*area(b)), tiny(1.0_rk))
             max_res_cq = max(max_res_cq, abs(tot1(b, iq(q)) - tot0(b, iq(q)) + dbed*area(b))/sc)
             if (abs(tot1(b, iq(q)) - tot0(b, iq(q)) + dbed*area(b))/sc > check_tol) then
@@ -603,6 +630,25 @@ contains
       n_bed_steps = n_bed_steps + 1
       t_last = t
    end subroutine
+
+   !---> jsasaki 2026-11-23: the reply's boundary block (sulfur_unification.md 4.3; bed_spinup.md 5.7)
+   subroutine book_block(b, blk)
+      integer, intent(in) :: b
+      real(rk), intent(in) :: blk(nblk)
+      if (iso4b > 0) then
+         cc(cell(kb(b), b), iso4b) = cc(cell(kb(b), b), iso4b) + blk(1)*area(b)/vol(kb(b), b)
+         so4_book_sum = so4_book_sum + blk(1)*area(b)
+      end if
+      bnd_last(:, b) = blk(2:8) - blk(9:15)
+      bnd_cum(:, b) = bnd_cum(:, b) + bnd_last(:, b)
+   end subroutine
+
+   real(rk) function bnd_step(e, b)
+      ! the booked bed boundary of the current step (ext_in - bur, mmol m-2)
+      integer, intent(in) :: e, b
+      bnd_step = bnd_last(e, b)
+   end function
+   !<--- jsasaki 2026-11-23
 
    real(rk) function bed_total(e, b)
       ! the bed's element inventory incl. what left through the shadow water (N2 removed; S, Ca supplied are external)
@@ -672,6 +718,17 @@ contains
                   'Fe2 returned as Fe(III)')
       write (line, '(2x,4es14.6)') (sum(bed_exp(e, :)*area), e = 1, 4)
       call logmsg(trim(line))
+      !---> jsasaki 2026-11-23: the boundary block, reported only when used (the legacy log is unchanged)
+      if (iso4b > 0) then
+         write (line, '(a,es14.6)') 'MUSE bed: sulfate booked into '//trim(book_so4)//', domain (mmol S): ', so4_book_sum
+         call logmsg(trim(line))
+      end if
+      if (any(bnd_cum /= 0.0_rk)) then
+         write (line, '(a,7es14.6)') 'MUSE bed: booked bed boundary ext_in - bur by element, domain (mmol):', &
+            (sum(bnd_cum(e, :)*area), e = 1, 7)
+         call logmsg(trim(line))
+      end if
+      !<--- jsasaki 2026-11-23
       if (nres > 0) then
          write (line, '(a,*(1x,a,es14.6))') 'MUSE bed: resuspended to the water, domain (mmol):', &
             (trim(res_species(e))//'->'//trim(res_water(e)), res_sum(e), e = 1, nres)
@@ -686,6 +743,7 @@ contains
          start = tot_start(iq(q))
          ! end - start = transport (incl. boundary) + sinking + bio + bed-step change; the bed's change cancels the last
          res = (tot_end(iq(q)) + b1) - (start + b0) - (tr_all(iq(q)) + sk_all(iq(q)) + bio_all(iq(q)))
+         res = res - sum(bnd_cum(e, :)*area)   ! jsasaki 2026-11-23: booked bed boundary (zero when off)
          write (line, '(2x,a24,6es14.6)') cq_name(q), start, tot_end(iq(q)), b0, b1, sum(bud_bed(:, iq(q))), &
             res/max(abs(start + b0), tiny(1.0_rk))
          call logmsg(trim(line))
@@ -705,6 +763,7 @@ contains
          bk = 0.0_rk
          if (iqbook > 0 .and. iqbook == iq(q)) bk = sum(book_cum)
          res = (tot_end(iq(q)) + b1) - (start + b0) - bnd_all(iq(q)) - sfc_all(iq(q)) - rep_all(iq(q)) - bk
+         res = res - sum(bnd_cum(e, :)*area)   ! jsasaki 2026-11-23: booked bed boundary (zero when off)
          write (line, '(a,a24,7es14.6)') 'independent ', cq_name(q), (tot_end(iq(q)) + b1) - (start + b0), &
             bnd_all(iq(q)), sfc_all(iq(q)), rep_all(iq(q)), bk, res, res/max(abs(start + b0), tiny(1.0_rk))
          call logmsg(trim(line))
