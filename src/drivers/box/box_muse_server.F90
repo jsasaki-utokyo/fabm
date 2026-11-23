@@ -40,6 +40,8 @@ contains
       integer :: ierr, st(MPI_STATUS_SIZE), u, ios, m, k, ibox, hdr(3)   ! jsasaki 2026-11-23: bed_spinup.md 5.2: hdr(3) replay flag
       !---> jsasaki 2026-11-23: TB-FVCOM box-ersem bed_spinup.md 4.2-5.2: per-box bed configuration, recording, saves
       real(rk) :: f_fe_in = 0._rk, er_fac = 1._rk, bur_prev(7) = 0._rk, bur_now(7)
+      real(rk) :: next_snap = -1._rk   ! jsasaki 2026-11-23: bed_spinup.md 5.3: time of the next bed snapshot (d)
+      character(len=1024) :: snapdir   ! jsasaki 2026-11-23: bed_spinup.md 5.3
       integer :: urec = -1
       logical :: replay
       !<--- jsasaki 2026-11-23
