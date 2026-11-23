@@ -67,6 +67,9 @@ module box_muse_cfg
    ! jsasaki 2026-11-23: TB-FVCOM box-ersem bed_spinup.md 4.2-5.1: recording of the bed messages (forcing.bin) and the
    ! per-box bed configuration directory (box_NNN.cfg); defaults off
    logical :: rec_forcing = .false.
+   ! jsasaki 2026-11-23: bed_spinup.md 5.3: a bed state snapshot (save_state) every bed_snap_days days of the run into
+   ! muse_out/box_NNN/snap/ (for the time-depth plots); 0 (default) = off
+   real(mrk) :: bed_snap_days = 0.0_mrk
    character(len=1024) :: bed_box_dir = ''
    ! jsasaki 2026-11-23: one fixed boundary block at the end of every bed reply, shared with the bed spin-up design
    ! (box-ersem/docs/bed_spinup.md section 5.7): so4_book, ext_in(1:7), bur(1:7) (mmol m-2 per step; elements C, N,
@@ -81,7 +84,8 @@ module box_muse_cfg
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
                        er_max_rel, &
                        book_so4, &   ! jsasaki 2026-11-23: sulfur_unification.md section 5
-                       rec_forcing, bed_box_dir   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.1
+                       rec_forcing, bed_box_dir, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.1
+                       bed_snap_days   ! jsasaki 2026-11-23: bed_spinup.md 5.3
 
    integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
 

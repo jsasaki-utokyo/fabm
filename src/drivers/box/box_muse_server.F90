@@ -15,7 +15,8 @@ module box_muse_server
                            reset_so4, remove_n2, fe_ox, nmap, ndep, noi, oi_name, len_init, len_step, len_reply, &
                            res_species, er_max_rel, nres, &
                            book_so4, off_blk, nblk, &   ! jsasaki 2026-11-23: sulfur_unification.md 4.3
-                           rec_forcing, bed_box_dir, tag_save   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
+                           rec_forcing, bed_box_dir, tag_save, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
+                           bed_snap_days   ! jsasaki 2026-11-23: bed_spinup.md 5.3
    use muse_engine
 
    implicit none
@@ -305,6 +306,22 @@ contains
             end if
             istep_now = istep_now + 1
             t_d = t0d + dtd
+            !---> jsasaki 2026-11-23: bed_spinup.md 5.3: a bed state snapshot every bed_snap_days days (save_state only:
+            ! output, the state is not changed); the first at bed_snap_days after the first step's start
+            if (bed_snap_days > 0._rk) then
+               if (next_snap < 0._rk) next_snap = t0d + bed_snap_days
+               if (t_d >= next_snap - 1e-6_rk * dtd) then
+                  write(snapdir, '(a,"/box_",i3.3,"/snap")') trim(cfg_out_dir), ibox
+                  call execute_command_line('mkdir -p "'//trim(snapdir)//'"', exitstat=ios)
+                  if (ios /= 0) call die('box_muse server: cannot create '//trim(snapdir))
+                  write(sfile, '(a,"/snap_",f0.4,".state")') trim(snapdir), t_d
+                  call save_state(trim(adjustl(sfile)))
+                  do while (next_snap <= t_d + 1e-6_rk * dtd)
+                     next_snap = next_snap + bed_snap_days
+                  end do
+               end if
+            end if
+            !<--- jsasaki 2026-11-23
             inv = inventories()
             r(1:nmap) = w(ksp(1:nmap))
             r(nmap + 1:2*nmap) = acc(ksp(1:nmap)) + acc_plant(ksp(1:nmap))
