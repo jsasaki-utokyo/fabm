@@ -201,7 +201,7 @@ contains
       real(rk),         intent(in) :: t, dt_bed
       logical :: ok
       character(len=512) :: msg
-      integer :: m, j, b, q, ierr, st(MPI_STATUS_SIZE), hdr(2)
+      integer :: m, j, b, q, ierr, st(MPI_STATUS_SIZE), hdr(3)   ! jsasaki 2026-11-23: bed_spinup.md 5.2: + replay flag (0 here)
       real(rk), allocatable :: v(:), oi(:,:)
       real(rk) :: inv(7)
       real(rk) :: inv11(11), tr(4, nbox)   ! jsasaki 2026-11-22: review r2 #3
@@ -307,7 +307,7 @@ contains
       allocate(bnd_cum(7, nbox), bnd_last(7, nbox)); bnd_cum = 0.0_rk; bnd_last = 0.0_rk   ! jsasaki 2026-11-23
       allocate(v(len_init()))
       do b = 1, nbox
-         hdr = [b, merge(1, 0, len_trim(state_in) > 0)]
+         hdr = [b, merge(1, 0, len_trim(state_in) > 0), 0]   ! jsasaki 2026-11-23: bed_spinup.md 5.2: not a replay
          v(1) = vol(kb(b), b)/area(b)
          v(2) = temp(kb(b), b)
          v(3) = salt(kb(b), b)
@@ -317,7 +317,7 @@ contains
             v(5 + m) = host_value(m, b)*map_scale(m)
          end do
          v(5 + nmap + 1:5 + nmap + noi) = oi(:, b)
-         call MPI_Send(hdr, 2, MPI_INTEGER, b, tag_init, comm, ierr)
+         call MPI_Send(hdr, 3, MPI_INTEGER, b, tag_init, comm, ierr)   ! jsasaki 2026-11-23: bed_spinup.md 5.2
          call MPI_Send(v, len_init(), MPI_DOUBLE_PRECISION, b, tag_init, comm, ierr)
       end do
       do b = 1, nbox

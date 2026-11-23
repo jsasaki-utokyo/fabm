@@ -10,6 +10,7 @@ module box_muse_cfg
    integer, parameter :: mrk = selected_real_kind(15, 300)
    integer, parameter :: maxm = 32, maxt = 3, maxq = 8
    integer, parameter :: tag_init = 1, tag_step = 2, tag_out = 3, tag_fin = 4, tag_reply = 5
+   integer, parameter :: tag_save = 6   ! jsasaki 2026-11-23: bed_spinup.md 5.2: a non-terminating save of the bed
 
    ! dissolved exchange: MUSE species <-> host variable of the bottom cell (an interior state or diagnostic), the
    ! host units -> mmol m-3 factor, and optionally a host state that receives the increment instead (map_water is
@@ -63,6 +64,10 @@ module box_muse_cfg
    ! jsasaki 2026-11-23: TB-FVCOM box-ersem/docs/sulfur_unification.md section 5: the host interior state that receives the
    ! bed's per-step sulfate interface increment acc(iSO4) (mmol S m-2 / cell height), e.g. 'pel_sulfur_SO4a'; '' = legacy
    character(len=64) :: book_so4 = ''
+   ! jsasaki 2026-11-23: TB-FVCOM box-ersem bed_spinup.md 4.2-5.1: recording of the bed messages (forcing.bin) and the
+   ! per-box bed configuration directory (box_NNN.cfg); defaults off
+   logical :: rec_forcing = .false.
+   character(len=1024) :: bed_box_dir = ''
    ! jsasaki 2026-11-23: one fixed boundary block at the end of every bed reply, shared with the bed spin-up design
    ! (box-ersem/docs/bed_spinup.md section 5.7): so4_book, ext_in(1:7), bur(1:7) (mmol m-2 per step; elements C, N,
    ! P, Si, S, Fe, Ca); zero when the features are off
@@ -75,7 +80,8 @@ module box_muse_cfg
                        state_in, state_out, out_dir, reset_so4, &
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
                        er_max_rel, &
-                       book_so4   ! jsasaki 2026-11-23: sulfur_unification.md section 5
+                       book_so4, &   ! jsasaki 2026-11-23: sulfur_unification.md section 5
+                       rec_forcing, bed_box_dir   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.1
 
    integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
 

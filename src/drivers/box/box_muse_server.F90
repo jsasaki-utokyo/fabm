@@ -14,7 +14,8 @@ module box_muse_server
                            map_species, dep_species, dep_fraction, state_in, state_out, cfg_out_dir => out_dir, &
                            reset_so4, remove_n2, fe_ox, nmap, ndep, noi, oi_name, len_init, len_step, len_reply, &
                            res_species, er_max_rel, nres, &
-                           book_so4, off_blk, nblk   ! jsasaki 2026-11-23: sulfur_unification.md 4.3
+                           book_so4, off_blk, nblk, &   ! jsasaki 2026-11-23: sulfur_unification.md 4.3
+                           rec_forcing, bed_box_dir, tag_save   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
    use muse_engine
 
    implicit none
@@ -35,7 +36,12 @@ contains
    subroutine muse_server_run(comm, rank, cfg_path)
       integer,          intent(in) :: comm, rank
       character(len=*), intent(in) :: cfg_path
-      integer :: ierr, st(MPI_STATUS_SIZE), u, ios, m, k, ibox, hdr(2)
+      integer :: ierr, st(MPI_STATUS_SIZE), u, ios, m, k, ibox, hdr(3)   ! jsasaki 2026-11-23: bed_spinup.md 5.2: hdr(3) replay flag
+      !---> jsasaki 2026-11-23: TB-FVCOM box-ersem bed_spinup.md 4.2-5.2: per-box bed configuration, recording, saves
+      real(rk) :: f_fe_in = 0._rk, er_fac = 1._rk, bur_prev(7) = 0._rk, bur_now(7)
+      integer :: urec = -1
+      logical :: replay
+      !<--- jsasaki 2026-11-23
       logical :: ok
       character(len=512) :: msg
       character(len=1024) :: bdir
@@ -80,10 +86,14 @@ contains
 
       ! initial message from rank 0: box index, state flag; hw, T, S, PAR, dt_bed, mapped water, initial values
       allocate(v(len_init()))
-      call MPI_Recv(hdr, 2, MPI_INTEGER, 0, tag_init, comm, st, ierr)
+      call MPI_Recv(hdr, 3, MPI_INTEGER, 0, tag_init, comm, st, ierr)   ! jsasaki 2026-11-23: + replay flag
       call MPI_Recv(v, len_init(), MPI_DOUBLE_PRECISION, 0, tag_init, comm, st, ierr)
       ibox = hdr(1); have_state = hdr(2) == 1
-      if (ibox /= rank) call die('box_muse server: box index differs from the rank')
+      replay = hdr(3) == 1   ! jsasaki 2026-11-23: bed_spinup.md 5.2: the replay driver names the box explicitly
+      if (ibox /= rank .and. .not. replay) call die('box_muse server: box index differs from the rank')
+      !---> jsasaki 2026-11-23: bed_spinup.md 4.2-4.3: the per-box bed configuration, read on every launch before setup
+      if (len_trim(bed_box_dir) > 0) call read_bed_box(ibox, f_fe_in)
+      !<--- jsasaki 2026-11-23
       dt_bed = v(5)
 
       ! the host provides the water (MUSE's water processes off), as sed_host_x
@@ -143,10 +153,21 @@ contains
 
       call setup()
       dep_base0(1:nspec) = dep
+      !---> jsasaki 2026-11-23: bed_spinup.md 4.2: the constant reactive Fe(III) input (mmol Fe m-2 d-1) with the base
+      ! deposition, and the erosion velocity rescaled from the legacy encoding density (1 - 0.75) 2650 kg m-3 to this
+      ! column's top-cell dry bulk density (both only with bed_box_dir)
+      if (len_trim(bed_box_dir) > 0) then
+         dep_base0(iFe3) = dep_base0(iFe3) + f_fe_in
+         er_fac = (1._rk - 0.75_rk) * 2650._rk / ((1._rk - phiz(1)) * rho_s * 1000._rk)
+         write(ulog, '(a,es14.6,a,f10.6)') 'bed_box: reactive Fe(III) input ', f_fe_in, ' mmol m-2 d-1; erosion factor ', er_fac
+      end if
+      !<--- jsasaki 2026-11-23
       call initial_state()
       !---> jsasaki 2026-11-22: review r1 #2: ERSEM's Q7 starts in MUSE's slow class (OMs/ONs/OPs), the class its
       ! deposition goes to; the engine's om_init route puts it into OMr (with q6_split(3) = 0 OMr holds only Q7)
-      if (.not. have_state) then
+      ! jsasaki 2026-11-23: bed_spinup.md 4.3: with om_init = toc (the given POC profile of the per-box configuration)
+      ! there is no ERSEM Q7 to move
+      if (.not. have_state .and. trim(om_init) /= 'toc') then
          if (trim(om_init) /= 'ersem' .or. q6_split(3) /= 0._rk) &
             call die('box_muse server: the Q7 -> OMs start needs om_init = ersem and q6_split(3) = 0')
          c(:, iOMs) = c(:, iOMs) + c(:, iOMr); c(:, iOMr) = 0._rk
@@ -213,6 +234,15 @@ contains
       end if
       call MPI_Send([inv, tr4], 11, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
       !<--- jsasaki 2026-11-22
+      !---> jsasaki 2026-11-23: bed_spinup.md 5.1: recording of every message the bed receives (stream, float64): a
+      ! header [len_init, len_step, nmap, ndep, hdr(1:3)], the init message, then per event [tag, v(1:len_step)]
+      if (rec_forcing) then
+         open(newunit=urec, file=trim(bdir)//'/forcing.bin', access='stream', form='unformatted', status='new', iostat=ios)
+         if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/forcing.bin')
+         write(urec) real([len_init(), len_step(), nmap, ndep, hdr(1), hdr(2), hdr(3)], rk), v
+      end if
+      bur_prev = species_elements(bur_acc)
+      !<--- jsasaki 2026-11-23
       deallocate(v)
 
       allocate(v(len_step()), r(len_reply()))
@@ -222,6 +252,7 @@ contains
          select case (st(MPI_TAG))
          case (tag_step)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_step, comm, st, ierr)
+            if (rec_forcing) write(urec) real(tag_step, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
             tsec = v(1); dtd = v(2) / 86400._rk; t0d = tsec / 86400._rk
             rec_d = v(8 + nmap + ndep) / 86400._rk   ! jsasaki 2026-11-22: review r2 #7
             ! jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock (mmol m-2) is kept when the water height changes
@@ -262,7 +293,8 @@ contains
             do m = 1, nres
                ores(m) = 0._rk
                if (v(7 + nmap + ndep) <= 0._rk) cycle
-               ores(m) = min(v(7 + nmap + ndep) * c(1, kres(m)) * dtd, &
+               ! jsasaki 2026-11-23: bed_spinup.md 4.3: er_fac rescales the velocity to this column's density (1 by default)
+               ores(m) = min(er_fac * v(7 + nmap + ndep) * c(1, kres(m)) * dtd, &
                              er_max_rel * dtd * sum(dz * c(:, kres(m))), c(1, kres(m)) * dz(1))
                ores(m) = max(ores(m), 0._rk)
                c(1, kres(m)) = c(1, kres(m)) - ores(m) / dz(1)
@@ -291,16 +323,29 @@ contains
                so4_acc_prev = acc(iSO4) + acc_plant(iSO4)
             end if
             !<--- jsasaki 2026-11-23
+            !---> jsasaki 2026-11-23: bed_spinup.md 5.7: ext_in = this step's external input by element (the reactive
+            ! Fe(III) input; the inert mineral carries no element), bur = this step's burial export by element
+            ! (accepted-substep transfers of the engine, bur_acc); both zero without bed_box_dir / burial
+            r(off_blk() + 7) = f_fe_in * dtd
+            bur_now = species_elements(bur_acc)
+            r(off_blk() + 9:off_blk() + 15) = bur_now - bur_prev
+            bur_prev = bur_now
+            !<--- jsasaki 2026-11-23
             res_tot(1:nres) = res_tot(1:nres) + ores(1:nres)
             call MPI_Send(r, len_reply(), MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
          case (tag_out)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_out, comm, st, ierr)
+            if (rec_forcing) write(urec) real(tag_out, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
             if (t_d > t_out_last) then
                call write_flux(t_d, .false.)
                call write_coupling(t_d)   ! jsasaki 2026-11-22: review r1 #9
             end if
          case (tag_fin)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_fin, comm, st, ierr)
+            if (rec_forcing) then   ! jsasaki 2026-11-23: bed_spinup.md 5.1 (newunit units are negative)
+               write(urec) real(tag_fin, rk), v
+               close(urec)
+            end if
             if (v(1) > 0.5_rk .and. len_trim(state_out) > 0) then
                write(sfile, '(a,"/box_",i3.3,".state")') trim(state_out), ibox
                call execute_command_line('mkdir -p "'//trim(state_out)//'"', exitstat=ios)
@@ -325,10 +370,52 @@ contains
             close(ucpl)   ! jsasaki 2026-11-22: review r1 #9
             call MPI_Send([1._rk], 1, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
             done = .true.
+         !---> jsasaki 2026-11-23: bed_spinup.md 5.2-5.3: a non-terminating save of the current bed (state and shadow Fe2)
+         ! into <state_out>/save_<label>/ (label = nint(v(1))); the run continues; no reply
+         case (tag_save)
+            call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_save, comm, st, ierr)
+            if (len_trim(state_out) == 0) call die('box_muse server: tag_save needs state_out')
+            write(bdir, '(a,"/save_",i6.6)') trim(state_out), nint(v(1))
+            call execute_command_line('mkdir -p "'//trim(bdir)//'"', exitstat=ios)
+            if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir))
+            write(sfile, '(a,"/box_",i3.3,".state")') trim(bdir), ibox
+            call save_state(trim(sfile))
+            write(sfile, '(a,"/box_",i3.3,".shadow")') trim(bdir), ibox
+            open(newunit=u, file=trim(sfile), status='new', action='write', iostat=ios)
+            if (ios /= 0) call die('box_muse server: cannot create '//trim(sfile))
+            write(u, '(es25.17)') w(iFe2) * hw
+            close(u)
+            write(ulog, '(a,f14.6,a)') 'state saved at t = ', t_d, ' d: '//trim(bdir)
+         !<--- jsasaki 2026-11-23
          case default
             call die('box_muse server: unknown message tag')
          end select
       end do
+   end subroutine
+
+   ! jsasaki 2026-11-23: new routine (bed_spinup.md 4.2-4.3): the per-box bed configuration <bed_box_dir>/box_NNN.cfg,
+   ! namelist &bed_box: MAR (g cm-2 yr-1), rho_s (g cm-3), the porosity curve (phi_top, phi_deep, phi_scale m), the
+   ! constant inert-mineral supply im_flux (g m-2 d-1) and the reactive Fe(III) input f_fe (mmol Fe m-2 d-1); a key left
+   ! out keeps the muse namelist value (f_fe: 0). Read on every launch, before validate() and setup().
+   subroutine read_bed_box(ibox, f_fe_out)
+      integer,  intent(in)  :: ibox
+      real(rk), intent(out) :: f_fe_out
+      real(rk) :: f_fe
+      character(len=1024) :: fn
+      integer :: u, ios
+      ! jsasaki 2026-11-23: + the given start (om_init 'toc': TOC profile in mg C g-1 and its class split; the Fe/S
+      ! solids fes_init, fes2_init, fes2_scale, fe3_scale), used on a fresh launch only
+      namelist /bed_box/ mar, rho_s, phi_top, phi_deep, phi_scale, im_flux, f_fe, om_init, toc_top, toc_deep, toc_scale, &
+                         toc_ff, toc_fs, fes_init, fes2_init, fes2_scale, fe3_scale
+      f_fe = 0._rk
+      write(fn, '(a,"/box_",i3.3,".cfg")') trim(bed_box_dir), ibox
+      open(newunit=u, file=trim(fn), status='old', action='read', iostat=ios)
+      if (ios /= 0) call die('box_muse server: cannot open '//trim(fn))
+      read(u, nml=bed_box, iostat=ios)
+      close(u)
+      if (ios /= 0) call die('box_muse server: namelist &bed_box in '//trim(fn))
+      if (.not. (f_fe >= 0._rk .and. f_fe < huge(1._rk))) call die('box_muse server: &bed_box f_fe must be >= 0')
+      f_fe_out = f_fe
    end subroutine
 
    ! jsasaki 2026-11-22: review r1 #9: new routine, the coupling ledger record

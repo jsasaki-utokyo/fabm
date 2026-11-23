@@ -127,6 +127,13 @@ if(FABM_BOX_MUSE)
   target_include_directories(fabm_box PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse")
   target_link_libraries(fabm_box PRIVATE box_muse_engine fabm MPI::MPI_Fortran)
   message(STATUS "fabm_box: MUSE bed from ${MUSE_SOURCE_DIR}")
+  # jsasaki 2026-11-23: TB-FVCOM box-ersem bed_spinup.md 5.2: the replay driver of one bed column (rank 0 replays a
+  # recording, rank 1 runs the unchanged bed server)
+  add_executable(box_muse_replay box_muse_cfg.F90 box_muse_server.F90 box_muse_replay.F90)
+  target_compile_definitions(box_muse_replay PRIVATE BOX_MUSE S10M_F S46_B S46_F S46_OM4)
+  target_include_directories(box_muse_replay PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse")
+  set_property(TARGET box_muse_replay PROPERTY Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules_replay)
+  target_link_libraries(box_muse_replay PRIVATE box_muse_engine fabm MPI::MPI_Fortran)
 endif()
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
