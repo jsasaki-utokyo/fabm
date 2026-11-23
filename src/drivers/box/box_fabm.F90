@@ -45,7 +45,8 @@ module box_fabm
    ! jsasaki 2026-11-23: sulfur_unification.md 4.2: the length (s) of the trial being evaluated, 0 outside a trial;
    ! linked only when a model requests the scalar 'box_step_length' (ERSEM sulfur_cycle isw_law = 1)
    real(rk), target :: box_step_len = 0.0_rk
-   integer :: utrace = -1   ! jsasaki 2026-11-23: G3 gate trace unit (-1 = not open)
+   integer :: utrace = 0   ! jsasaki 2026-11-23: G3 gate trace unit
+   logical :: trace_open = .false.   ! jsasaki 2026-11-23: newunit units are negative, so a flag marks the open trace
    real(rk) :: t_model = 0.0_rk
    real(rk) :: t_step = 0.0_rk
    integer(kind=8), public :: n_rhs_evals = 0
@@ -618,7 +619,8 @@ contains
       real(rk), intent(in) :: t0, h
       integer, intent(in) :: phase
       integer :: j, ios
-      if (utrace < 0) then
+      if (.not. trace_open) then
+         trace_open = .true.
          open(newunit=utrace, file=trim(gate_trace), status='new', action='write', iostat=ios)
          if (ios /= 0) call fatal('trace_trial', 'cannot create '//trim(gate_trace))
          write(utrace, '(a)', advance='no') 't0,h,phase'
