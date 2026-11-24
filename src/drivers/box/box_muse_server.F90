@@ -16,7 +16,8 @@ module box_muse_server
                            res_species, er_max_rel, nres, &
                            book_so4, off_blk, nblk, &   ! jsasaki 2026-11-23: sulfur_unification.md 4.3
                            rec_forcing, bed_box_dir, tag_save, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
-                           bed_snap_days   ! jsasaki 2026-11-23: bed_spinup.md 5.3
+                           bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
+                           bed_hold_dir   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b)
    use muse_engine
 
    implicit none
@@ -31,6 +32,10 @@ module box_muse_server
    real(rk) :: dep_base0(64) = 0._rk, inv0x(7) = 0._rk
    real(rk) :: n2_out = 0._rk, so4_in = 0._rk, ca_in = 0._rk, fe_back = 0._rk, feox_o2 = 0._rk, feox_ta = 0._rk
    real(rk) :: so4_acc_prev = 0._rk   ! jsasaki 2026-11-23: acc(iSO4) at the end of the previous bed step (book_so4)
+   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the held POC classes and their given profiles
+   real(rk), allocatable :: hold_c(:, :)
+   integer :: hold_id(6) = 0
+   real(rk) :: hold_acc(6) = 0._rk   ! jsasaki 2026-11-24: held change since the last record (mmol m-2)
 
 contains
 
@@ -195,6 +200,11 @@ contains
       do m = 1, nmap
          w(ksp(m)) = v(5 + m)
       end do
+      ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the given POC profiles, applied before the budget baseline
+      if (len_trim(bed_hold_dir) > 0) then
+         call hold_load(ibox)
+         call hold_apply('load')
+      end if
       call reset_budgets(inv0x)
       open(newunit=uflux, file=trim(bdir)//'/flux.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/flux.csv')
@@ -308,6 +318,8 @@ contains
             end if
             istep_now = istep_now + 1
             t_d = t0d + dtd
+            ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the given POC is held after every bed step
+            if (len_trim(bed_hold_dir) > 0) call hold_apply('step')
             !---> jsasaki 2026-11-23: bed_spinup.md 5.3: a bed state snapshot every bed_snap_days days (save_state only:
             ! output, the state is not changed); the first at bed_snap_days after the first step's start
             if (bed_snap_days > 0._rk) then
@@ -394,6 +406,9 @@ contains
          case (tag_save)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_save, comm, st, ierr)
             if (len_trim(state_out) == 0) call die('box_muse server: tag_save needs state_out')
+            ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): at a cycle end (label < 1000) the POC is reset to the
+            ! given profiles before the save, so the next cycle and the save hold the given POC
+            if (len_trim(bed_hold_dir) > 0 .and. nint(v(1)) < 1000) call hold_apply('cycle end')
             write(bdir, '(a,"/save_",i6.6)') trim(state_out), nint(v(1))
             call execute_command_line('mkdir -p "'//trim(bdir)//'"', exitstat=ios)
             if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir))
@@ -416,6 +431,59 @@ contains
    ! namelist &bed_box: MAR (g cm-2 yr-1), rho_s (g cm-3), the porosity curve (phi_top, phi_deep, phi_scale m), the
    ! constant inert-mineral supply im_flux (g m-2 d-1) and the reactive Fe(III) input f_fe (mmol Fe m-2 d-1); a key left
    ! out keeps the muse namelist value (f_fe: 0). Read on every launch, before validate() and setup().
+   !---> jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): hold the given POC (new routines). hold_load reads the
+   ! profiles of OMs, OMr, ONs, ONr, OPs, OPr (bulk mmol m-3) from <bed_hold_dir>/box_NNN.state (a save_state file of
+   ! the same grid and species count); hold_apply sets the column to them and writes the change of each class
+   ! (mmol m-2, new - old) to run.log. Only these six species are touched; every rate law is unchanged.
+   subroutine hold_load(ibox)
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+      integer, intent(in) :: ibox
+      character(len=1100) :: hf
+      character(len=1024) :: hl
+      integer :: uh, n1, n2, i, k
+      real(rk), allocatable :: dzh(:), row(:)
+      write(hf, '(a,"/box_",i3.3,".state")') trim(bed_hold_dir), ibox
+      open(newunit=uh, file=trim(hf), status='old', action='read', iostat=ios)
+      if (ios /= 0) call die('box_muse server: cannot open the hold file '//trim(hf))
+      read(uh, '(a)', iostat=ios) hl
+      read(uh, *, iostat=ios) n1, n2
+      if (ios /= 0 .or. n1 /= nz .or. n2 /= nspec) call die('box_muse server: hold file grid or species count differs')
+      allocate(dzh(nz), row(nspec))
+      read(uh, *, iostat=ios) dzh
+      if (ios /= 0) call die('box_muse server: hold file grid unreadable')
+      if (maxval(abs(dzh - dz)) > 1e-12_rk * maxval(dz)) call die('box_muse server: hold file grid differs')
+      allocate(hold_c(nz, 6))
+      hold_id = [iOMs, iOMr, iONs, iONr, iOPs, iOPr]
+      do i = 1, nz
+         read(uh, *, iostat=ios) row
+         if (ios /= 0) call die('box_muse server: hold file concentrations unreadable')
+         do k = 1, 6
+            hold_c(i, k) = row(hold_id(k))
+         end do
+      end do
+      close(uh)
+      if (.not. all(ieee_is_finite(hold_c))) call die('box_muse server: hold profiles not finite')
+      write(ulog, '(a)') 'POC held at the profiles of '//trim(hf)
+   end subroutine
+
+   subroutine hold_apply(when)
+      ! when = 'step': after every bed step (review hold r1 #1: the stocks are held during the integration, the
+      ! reaction and transport terms stay active); the change is accumulated and written at the next cycle end
+      character(len=*), intent(in) :: when
+      real(rk) :: dd(6)
+      integer :: k
+      do k = 1, 6
+         dd(k) = sum((hold_c(:, k) - c(:, hold_id(k))) * dz)
+         c(:, hold_id(k)) = hold_c(:, k)
+      end do
+      hold_acc = hold_acc + dd
+      if (when == 'step') return
+      write(ulog, '(a,f14.6,a,6es14.5)') 'POC held ('//when//') at t = ', t_d, &
+         ' d, booked change since the last record OMs OMr ONs ONr OPs OPr (mmol m-2): ', hold_acc
+      hold_acc = 0._rk
+   end subroutine
+   !<--- jsasaki 2026-11-24
+
    subroutine read_bed_box(ibox, f_fe_out)
       integer,  intent(in)  :: ibox
       real(rk), intent(out) :: f_fe_out

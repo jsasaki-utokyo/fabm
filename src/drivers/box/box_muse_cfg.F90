@@ -70,6 +70,9 @@ module box_muse_cfg
    ! jsasaki 2026-11-23: bed_spinup.md 5.3: a bed state snapshot (save_state) every bed_snap_days days of the run into
    ! muse_out/box_NNN/snap/ (for the time-depth plots); 0 (default) = off
    real(mrk) :: bed_snap_days = 0.0_mrk
+   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): directory of box_NNN.state holding the given POC profiles (OMs,
+   ! OMr, ONs, ONr, OPs, OPr); the bed is reset to them at load and at every cycle-end save; empty (default) = off
+   character(len=1024) :: bed_hold_dir = ''
    character(len=1024) :: bed_box_dir = ''
    ! jsasaki 2026-11-23: one fixed boundary block at the end of every bed reply, shared with the bed spin-up design
    ! (box-ersem/docs/bed_spinup.md section 5.7): so4_book, ext_in(1:7), bur(1:7) (mmol m-2 per step; elements C, N,
@@ -85,7 +88,8 @@ module box_muse_cfg
                        er_max_rel, &
                        book_so4, &   ! jsasaki 2026-11-23: sulfur_unification.md section 5
                        rec_forcing, bed_box_dir, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.1
-                       bed_snap_days   ! jsasaki 2026-11-23: bed_spinup.md 5.3
+                       bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
+                       bed_hold_dir   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b)
 
    integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
 
