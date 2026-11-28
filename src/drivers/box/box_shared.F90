@@ -57,6 +57,11 @@ module box_shared
    real(rk), allocatable, target :: temp(:,:), salt(:,:), rho(:,:)       ! (nlayer, nbox)
    real(rk), allocatable, target :: swrad(:), wind(:), taub(:), tair(:), pair(:), sst(:)
    real(rk), allocatable :: vol_file(:,:)                 ! file volume at the start of the current record
+   !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: optional shear moments of the current record (slot order; zero below the
+   ! bed); allocated only when a shear_file is given
+   logical :: shear_active = .false.
+   real(rk), allocatable, target :: shear_sqrt(:,:), shear_eps(:,:)   ! (nlayer, nbox): <sqrt(eps)> m s-3/2, <eps> m2 s-3
+   !<--- jsasaki 2026-11-28
 
    ! --- driver volume and derived geometry (slot order) ------------------------------------------------------------
    real(rk), allocatable, target :: vol(:,:)              ! m3, integrated from the flows

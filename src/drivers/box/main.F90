@@ -64,6 +64,7 @@ program fabm_box
    call read_config(cfg)
 
    call open_operator(operator_file, exchange_file)
+   if (len_trim(shear_file) > 0) call open_shear(shear_file)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
    write (line, '(a,i0,a,i0,a,i0,a,i0,a,i0,a)') 'operator: ', nbox, ' boxes, ', nlayer, ' layer slots, ', nlink, &
       ' links (', nobc, ' open boundary), ', nriver, ' rivers'
    call logmsg(trim(line))
@@ -200,7 +201,9 @@ program fabm_box
             call prepare()
             call vertical_movement(wv)
             if (nbs > 0) call budget_begin()   ! jsasaki 2026-11-22: PFT niche budget
+            call ledger_face_begin()   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2 (no-op when the ledger is off)
             call sinking_step(dtp, n_int, cc(:, 1:n_int), wv)
+            call ledger_face_end()     ! jsasaki 2026-11-28
             if (nbs > 0) call budget_add(8)   ! jsasaki 2026-11-22: PFT niche budget (sinking)
             if (check_finite_used(cc) /= 0) call fatal('fabm_box', 'non-finite state after sinking')
             call state_mass(cc, m1)

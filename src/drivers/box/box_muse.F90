@@ -14,6 +14,7 @@ module box_muse
    use box_muse_server, only: muse_server_run
    use box_muse_recon, only: recon_scale, recon_terms   ! jsasaki 2026-11-22: near-anoxia: floored reconciliation scale
    use box_output, only: bud, it_bed, noclobber   ! jsasaki 2026-11-22: review r3 #3 (bed budget term), #1 (no-clobber)
+   use box_config, only: ledger_harvest   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
    implicit none
 
@@ -134,6 +135,15 @@ contains
       inquire (file=trim(host_output), exist=ex)
       if (ex) call fatal('box_muse', trim(host_output)//' exists: a muse-ersem-box run needs a new run directory')
       noclobber = .true.   ! jsasaki 2026-11-22: review r3 #1: the host NetCDF is created only if absent
+      !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the full receiver harvest per box (host bottom units, mg m-2),
+      ! cumulative, as its own series for the reconciliation of the source ledger; defined before the output file is created
+      if (ledger_harvest) then
+         harv_n = ndep
+         allocate(harv_name(harv_n), harv_cum(nbox, harv_n))
+         harv_name = dep_pool(1:ndep)
+         harv_cum = 0.0_rk
+      end if
+      !<--- jsasaki 2026-11-28
       !---> jsasaki 2026-11-22: review r4 #2: a saved bed is loaded only after its manifest has been verified
       ! (muse/checkpoint_manifest.py verify writes STATEIN_VERIFIED, holding the verified directory, into the run dir)
       if (len_trim(state_in) > 0) then
@@ -537,6 +547,7 @@ contains
          end do
          do m = 1, ndep
             amt = cc(cell(kb(b), b), n_int + jdep(m))
+            if (harv_n > 0) harv_cum(b, m) = harv_cum(b, m) + amt   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
             v(6 + nmap + m, b) = amt*dep_scale(m)
             cc(cell(kb(b), b), n_int + jdep(m)) = 0.0_rk
          end do

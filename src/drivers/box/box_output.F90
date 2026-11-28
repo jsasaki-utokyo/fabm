@@ -4,7 +4,9 @@ module box_output
 
    use netcdf
    use box_shared
-   use box_fabm, only: model, n_int, n_bt, n_sf, numc, ncq, cc, cq_names, cq_units
+   use box_fabm, only: model, n_int, n_bt, n_sf, numc, ncq, cc, cq_names, cq_units, &
+                       led_n, led_hz_n, led_face_n, harv_n, led_name, led_hz_name, led_face_name, harv_name, led_units, &
+                       led_hz_units, led_cum, led_hz_cum, led_face_cum, harv_cum   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
    implicit none
 
@@ -64,6 +66,7 @@ module box_output
    integer :: d_time, d_box, d_layer
    integer :: v_time, v_vol, v_temp, v_salt, v_thick
    integer, allocatable :: v_state(:), v_diag_int(:), v_diag_hz(:)
+   integer, allocatable :: v_led(:), v_ledhz(:), v_ledface(:), v_harv(:)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
 contains
 
@@ -142,6 +145,29 @@ contains
          end associate
       end do
 
+      !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the accepted-stage ledger series (cumulative per box, from the run
+      ! start); none when the ledger is off, so the file is unchanged
+      allocate(v_led(led_n), v_ledhz(led_hz_n), v_ledface(led_face_n), v_harv(harv_n))
+      do j = 1, led_n
+         call def_var('ledger_'//trim(led_name(j)), d2, trim(led_units(j))//' m d', 'cumulative accepted-stage integral of '// &
+                      trim(led_name(j))//' (volume-weighted V/A, per box area, rate per day x stage length in days)', v_led(j))
+      end do
+      do j = 1, led_hz_n
+         call def_var('ledger_hz_'//trim(led_hz_name(j)), d2, trim(led_hz_units(j))//' d', &
+                      'cumulative accepted-stage integral of '//trim(led_hz_name(j))//' (rate per day x stage length in days)', &
+                      v_ledhz(j))
+      end do
+      do j = 1, led_face_n
+         call def_var('ledger_face_'//trim(led_face_name(j)), d2, 'state units m', &
+                      'cumulative inventory change of '//trim(led_face_name(j))// &
+                      ' below the face in the sinking steps (sum thickness x concentration, per box area)', v_ledface(j))
+      end do
+      do j = 1, harv_n
+         call def_var('ledger_harvest_'//trim(harv_name(j)), d2, 'receiver units', &
+                      'cumulative amount harvested from the receiver '//trim(harv_name(j))//' by the bed steps (per box area)', &
+                      v_harv(j))
+      end do
+      !<--- jsasaki 2026-11-28
       !---> jsasaki 2026-11-22: review r1 #11: per-box budget terms; the units are built in a variable (the
       ! associate of an expression wrote empty units with ifx)
       allocate(bud(nbox, ncq, nterm), bud_total0(ncq))
@@ -238,6 +264,20 @@ contains
          p1 => model%get_horizontal_diagnostic_data(j)
          if (associated(p1)) call put2(v_diag_hz(j), p1)
       end do
+      !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the ledger series
+      do j = 1, led_n
+         call put2(v_led(j), led_cum(:, j))
+      end do
+      do j = 1, led_hz_n
+         call put2(v_ledhz(j), led_hz_cum(:, j))
+      end do
+      do j = 1, led_face_n
+         call put2(v_ledface(j), led_face_cum(:, j))
+      end do
+      do j = 1, harv_n
+         call put2(v_harv(j), harv_cum(:, j))
+      end do
+      !<--- jsasaki 2026-11-28
       if (budgets) then
          ! jsasaki 2026-11-22: review r1 #11: every term per box and for the domain
          do q = 1, ncq

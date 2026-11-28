@@ -32,6 +32,23 @@ module box_config
    integer  :: benthic_interval = 1              ! call benthic_step every N biological steps
    ! jsasaki 2026-11-22: muse-ersem-box: the MUSE configuration file (&box_muse and MUSE's groups), benthic_model = 'muse'
    character(len=pathlen) :: benthic_config = ''
+   !---> jsasaki 2026-11-28: TB-FVCOM box-ersem docs/aggregation_sinking.md 5.2: optional turbulence input of a model that
+   ! requests the standard variables box_shear_sqrt_dissipation / box_shear_dissipation (NetCDF of boxtool shear: sqrt_dissipation
+   ! and dissipation (rec, box, layer), the operator's record clock); '' = off. A model that requests them without the file (or,
+   ! for box_shear_rate, without a &box_env constant) stops the run.
+   character(len=pathlen) :: shear_file = ''
+   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2: accepted-stage ledger (all default empty = off, nothing is booked).
+   ! ledger_names: interior diagnostics (volume-weighted rate x accepted stage length -> amount per box area); ledger_hz_names:
+   ! bottom (horizontal) diagnostics (rate x stage length); ledger_face_states: interior states whose inventory change below
+   ! sigma interface ledger_face_layer (layers counted from the surface above the face) is booked in the sinking step.
+   ! The *_opt lists may name variables the model does not have (a common ledger schema of runs with and without a
+   ! module): they are booked and written as structural zeros. ledger_harvest: cumulative MUSE receiver harvest per box.
+   character(len=128) :: ledger_names(maxlist) = '', ledger_names_opt(maxlist) = ''
+   character(len=128) :: ledger_hz_names(maxlist) = '', ledger_hz_names_opt(maxlist) = ''
+   character(len=128) :: ledger_face_states(maxlist) = '', ledger_face_states_opt(maxlist) = ''
+   integer :: ledger_face_layer = 15
+   logical :: ledger_harvest = .false.
+   !<--- jsasaki 2026-11-28
    logical  :: check_volume = .true.             ! report drift of the integrated volume against the file volume
 
    ! &box_bc
@@ -73,7 +90,9 @@ contains
       namelist /box_run/ operator_file, fabm_yaml, start, stop, dt_bio, max_courant, max_substeps, ode_method, &
                          adaptive_dt, min_dt_fraction, repair_state, closure, vertical_closure, exchange_file, bc_file, &
                          init_file, transport, sinking, benthic_model, benthic_interval, check_volume, &
-                         benthic_config   ! jsasaki 2026-11-22: muse-ersem-box
+                         benthic_config, &   ! jsasaki 2026-11-22: muse-ersem-box
+                         shear_file, ledger_names, ledger_names_opt, ledger_hz_names, ledger_hz_names_opt, &
+                         ledger_face_states, ledger_face_states_opt, ledger_face_layer, ledger_harvest   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
       namelist /box_bc/ obc_default, river_default, obc_names, obc_values, river_names, river_values
       namelist /box_env/ env_names, env_values
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
@@ -119,6 +138,14 @@ contains
 #endif
       !<--- jsasaki 2026-11-22
       if (benthic_interval < 1) call fatal('read_config', 'benthic_interval must be >= 1')
+      !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2
+      if (ledger_face_layer < 1) call fatal('read_config', 'ledger_face_layer must be >= 1')
+      if ((any(len_trim(ledger_names) > 0) .or. any(len_trim(ledger_hz_names) > 0) .or. any(len_trim(ledger_names_opt) > 0) .or. &
+           any(len_trim(ledger_hz_names_opt) > 0)) .and. .not. output_budgets) &
+         call fatal('read_config', 'the ledger needs output_budgets = .true. (accepted-stage bookkeeping)')
+      if ((any(len_trim(ledger_face_states) > 0) .or. any(len_trim(ledger_face_states_opt) > 0)) .and. .not. sinking) &
+         call fatal('read_config', 'ledger_face_states needs sinking = .true.')
+      !<--- jsasaki 2026-11-28
       ! jsasaki 2026-11-22: box-ersem M5: output_sync_every
       if (output_sync_every < 0) call fatal('read_config', 'output_sync_every must be >= 0')
       if (output_interval < dt_bio) call fatal('read_config', 'output_interval must be >= dt_bio')

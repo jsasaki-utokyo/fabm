@@ -17,9 +17,11 @@
 module box_fabm
 
    use fabm
-   use fabm_types, only: output_none, type_model_list_node, type_global_standard_variable   ! jsasaki 2026-11-23: + box_step_length
+   use fabm_types, only: output_none, type_model_list_node, type_global_standard_variable, &   ! jsasaki 2026-11-23: + box_step_length
+                         type_interior_standard_variable   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2: shear variables
    use box_shared
-   use box_config, only: gate_trace   ! jsasaki 2026-11-23: sulfur_unification.md G3
+   use box_config, only: gate_trace, ledger_names, ledger_names_opt, ledger_hz_names, ledger_hz_names_opt, &   ! jsasaki 2026-11-23: sulfur_unification.md G3
+                         ledger_face_states, ledger_face_states_opt, ledger_face_layer   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
    implicit none
 
@@ -31,6 +33,7 @@ module box_fabm
    public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
    public rep_mass, rep_cq, sflux_cq, bflux_cq, record_fluxes
    public rep_box_mass   ! jsasaki 2026-11-22: box-ersem PFT niche budget: per-box repair booking in main
+   public ledger_face_begin, ledger_face_end   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
    ! MUSE extension points (design 5.4)
    public bottom_slot, bottom_cell_index, bottom_cell_thickness, bottom_cell_volume, bed_area, interior_index, &
           bottom_cell_value, set_bottom_cell_value
@@ -85,6 +88,19 @@ module box_fabm
    real(rk), public :: book_rate_scale = 0.0_rk
    real(rk), allocatable, public :: book_acc(:), book_cum(:)
    !<--- jsasaki 2026-11-22
+   !---> jsasaki 2026-11-28: TB-FVCOM box-ersem docs/aggregation_sinking.md 5.2: the accepted-stage ledger. Series i of each
+   ! group is the cumulative amount per box area from the run start: interior diagnostics (rate per day x accepted stage length
+   ! in days, volume-weighted V/A), bottom diagnostics (rate per day x stage length), the sinking-step inventory change of the
+   ! listed states below the face, and the cumulative MUSE receiver harvest. Index 0 = a name the model does not have (an *_opt
+   ! entry): booked and written as a structural zero. All counts are 0 (nothing booked, nothing written) unless configured.
+   integer, public :: led_n = 0, led_hz_n = 0, led_face_n = 0, harv_n = 0
+   character(len=128), allocatable, public :: led_name(:), led_hz_name(:), led_face_name(:)
+   character(len=64),  allocatable, public :: harv_name(:)
+   character(len=128), allocatable, public :: led_units(:), led_hz_units(:)
+   integer, allocatable :: led_idx(:), led_hz_idx(:), led_face_idx(:)
+   real(rk), allocatable, public :: led_cum(:,:), led_hz_cum(:,:), led_face_cum(:,:), harv_cum(:,:)   ! (nbox, n) / (n, nbox)
+   real(rk), allocatable :: led_acc(:,:), led_hz_acc(:,:), led_face_before(:,:)
+   !<--- jsasaki 2026-11-28
    ! stage bookkeeping of the explicit schemes (Euler, midpoint RK2, classical RK4 of the GOTM template)
    logical  :: in_step = .false., stage_bad = .false.
    integer  :: stage = 0
@@ -110,7 +126,9 @@ contains
       type (type_fabm_horizontal_variable_id) :: hid
       type (type_fabm_scalar_variable_id)     :: sid
       logical :: all_diag
+      logical :: shear_rate_given, need_sq, need_eps, need_rate   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
+      shear_rate_given = .false.   ! jsasaki 2026-11-28
       ode = ode_method
       adaptive = adaptive_dt
       repair = repair_state
@@ -178,6 +196,20 @@ contains
             call logmsg('  constant (horizontal) '//trim(env_names(i)))
             cycle
          end if
+         !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the constant shear rate (module phyto_aggregation, shear_source 2)
+         ! is found by its standard name
+         if (trim(env_names(i)) == 'box_shear_rate') then
+            iid = model%get_interior_variable_id(type_interior_standard_variable(name='box_shear_rate', units='s-1'))
+            if (associated(iid%variable)) then
+               allocate(consts(j)%a3(nlayer, nbox))
+               consts(j)%a3 = env_values(i)
+               call model%link_interior_data(iid, consts(j)%a3, source=data_source_user)
+               call logmsg('  constant (interior) box_shear_rate')
+               shear_rate_given = .true.
+               cycle
+            end if
+         end if
+         !<--- jsasaki 2026-11-28
          sid = model%get_scalar_variable_id(trim(env_names(i)))
          if (associated(sid%variable)) then
             allocate(consts(j)%s)
@@ -188,6 +220,33 @@ contains
          end if
          call fatal('init_fabm', 'box_env: no FABM variable named '//trim(env_names(i)))
       end do
+
+      !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the turbulence source mode (file, constant or none). The model's
+      ! dependencies are resolved here, before model%start: a model that asks for shear in the mode "none" stops with an
+      ! explicit message, and so does a shear file that no model asks for
+      shear_rate_given = any(env_names == 'box_shear_rate')
+      iid = model%get_interior_variable_id(type_interior_standard_variable(name='box_shear_sqrt_dissipation', units='m s-3/2'))
+      need_sq = associated(iid%variable)
+      iid = model%get_interior_variable_id(type_interior_standard_variable(name='box_shear_dissipation', units='m2 s-3'))
+      need_eps = associated(iid%variable)
+      iid = model%get_interior_variable_id(type_interior_standard_variable(name='box_shear_rate', units='s-1'))
+      need_rate = associated(iid%variable)
+      if (need_sq .neqv. need_eps) call fatal('init_fabm', 'a model asks for only one of box_shear_sqrt_dissipation, '// &
+         'box_shear_dissipation')
+      if (need_sq .and. .not. shear_active) call fatal('init_fabm', 'a model asks for the shear moments '// &
+         '(box_shear_sqrt_dissipation, box_shear_dissipation) but no shear_file is given (turbulence source mode: none)')
+      if (need_rate .and. .not. shear_rate_given) call fatal('init_fabm', 'a model asks for box_shear_rate but &box_env '// &
+         'has no constant of that name (turbulence source mode: none)')
+      if (need_sq .and. need_rate) call fatal('init_fabm', 'models ask for both the shear moments and box_shear_rate: one '// &
+         'turbulence source mode per run')
+      if (shear_active .and. .not. need_sq) call fatal('init_fabm', 'shear_file is given but no model asks for the shear moments')
+      if (shear_active) then
+         call model%link_interior_data(type_interior_standard_variable(name='box_shear_sqrt_dissipation', units='m s-3/2'), shear_sqrt)
+         call model%link_interior_data(type_interior_standard_variable(name='box_shear_dissipation', units='m2 s-3'), shear_eps)
+         call logmsg('  shear moments linked from the shear file (piecewise constant per operator record)')
+      end if
+      call init_ledger()
+      !<--- jsasaki 2026-11-28
 
       ! diagnostics to save
       all_diag = any(diag_names == 'all')
@@ -262,6 +321,185 @@ contains
          ' per second (dt = 1 s):'
       call logmsg(trim(line)//trim(others))
    end subroutine
+
+   !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the accepted-stage ledger (all lists empty = off)
+   subroutine init_ledger()
+      integer :: i, j, n, nopt
+      character(len=128) :: nm
+      logical :: opt, found
+
+      ! interior diagnostics: names first, then the optional ones
+      n = count(len_trim(ledger_names) > 0)
+      nopt = count(len_trim(ledger_names_opt) > 0)
+      led_n = n + nopt
+      allocate(led_name(led_n), led_idx(led_n), led_units(led_n))
+      do i = 1, led_n
+         opt = i > n
+         call pick_name(ledger_names, ledger_names_opt, i, n, nm)
+         led_name(i) = nm
+         led_idx(i) = 0
+         led_units(i) = ''
+         found = .false.
+         do j = 1, size(model%interior_diagnostic_variables)
+            if (model%interior_diagnostic_variables(j)%name == trim(nm)) then
+               if (model%interior_diagnostic_variables(j)%output == output_none) &
+                  call fatal('init_ledger', 'ledger diagnostic '//trim(nm)//' cannot be stored (output_none)')
+               model%interior_diagnostic_variables(j)%save = .true.
+               led_idx(i) = j
+               led_units(i) = model%interior_diagnostic_variables(j)%units
+               found = .true.
+            end if
+         end do
+         if (.not. found) then
+            if (.not. opt) call fatal('init_ledger', 'ledger_names: no interior diagnostic '//trim(nm))
+            call logmsg('ledger: '//trim(nm)//' is not in the model: structural zero')
+         end if
+      end do
+      allocate(led_cum(nbox, led_n), led_acc(nbox, led_n))
+      led_cum = 0.0_rk; led_acc = 0.0_rk
+
+      ! bottom (horizontal) diagnostics
+      n = count(len_trim(ledger_hz_names) > 0)
+      nopt = count(len_trim(ledger_hz_names_opt) > 0)
+      led_hz_n = n + nopt
+      allocate(led_hz_name(led_hz_n), led_hz_idx(led_hz_n), led_hz_units(led_hz_n))
+      do i = 1, led_hz_n
+         opt = i > n
+         call pick_name(ledger_hz_names, ledger_hz_names_opt, i, n, nm)
+         led_hz_name(i) = nm
+         led_hz_idx(i) = 0
+         led_hz_units(i) = ''
+         found = .false.
+         do j = 1, size(model%horizontal_diagnostic_variables)
+            if (model%horizontal_diagnostic_variables(j)%name == trim(nm)) then
+               if (model%horizontal_diagnostic_variables(j)%output == output_none) &
+                  call fatal('init_ledger', 'ledger diagnostic '//trim(nm)//' cannot be stored (output_none)')
+               model%horizontal_diagnostic_variables(j)%save = .true.
+               led_hz_idx(i) = j
+               led_hz_units(i) = model%horizontal_diagnostic_variables(j)%units
+               found = .true.
+            end if
+         end do
+         if (.not. found) then
+            if (.not. opt) call fatal('init_ledger', 'ledger_hz_names: no horizontal diagnostic '//trim(nm))
+            call logmsg('ledger: '//trim(nm)//' is not in the model: structural zero')
+         end if
+      end do
+      allocate(led_hz_cum(nbox, led_hz_n), led_hz_acc(nbox, led_hz_n))
+      led_hz_cum = 0.0_rk; led_hz_acc = 0.0_rk
+
+      ! interior states booked in the sinking step
+      n = count(len_trim(ledger_face_states) > 0)
+      nopt = count(len_trim(ledger_face_states_opt) > 0)
+      led_face_n = n + nopt
+      allocate(led_face_name(led_face_n), led_face_idx(led_face_n))
+      do i = 1, led_face_n
+         opt = i > n
+         call pick_name(ledger_face_states, ledger_face_states_opt, i, n, nm)
+         led_face_name(i) = nm
+         led_face_idx(i) = 0
+         found = .false.
+         do j = 1, size(model%interior_state_variables)
+            if (model%interior_state_variables(j)%name == trim(nm)) then
+               led_face_idx(i) = j
+               found = .true.
+            end if
+         end do
+         if (.not. found) then
+            if (.not. opt) call fatal('init_ledger', 'ledger_face_states: no interior state '//trim(nm))
+            call logmsg('ledger: '//trim(nm)//' is not in the model: structural zero')
+         end if
+      end do
+      if (led_face_n > 0 .and. ledger_face_layer >= nlayer) &
+         call fatal('init_ledger', 'ledger_face_layer must be smaller than the number of layer slots')
+      allocate(led_face_cum(nbox, led_face_n), led_face_before(nbox, led_face_n))
+      led_face_cum = 0.0_rk; led_face_before = 0.0_rk
+      if (led_n + led_hz_n + led_face_n > 0) &
+         call logmsg('ledger: accepted-stage booking of the listed diagnostics and the sinking-face inventory change is ON')
+   end subroutine init_ledger
+
+   subroutine pick_name(names, names_opt, i, n, nm)
+      ! the i-th ledger name: the first n from the required list, the rest from the optional list
+      character(len=*), intent(in)  :: names(:), names_opt(:)
+      integer,          intent(in)  :: i, n
+      character(len=*), intent(out) :: nm
+      integer :: k, cnt
+      nm = ''
+      if (i <= n) then
+         cnt = 0
+         do k = 1, size(names)
+            if (len_trim(names(k)) > 0) then
+               cnt = cnt + 1
+               if (cnt == i) then
+                  nm = names(k)
+                  return
+               end if
+            end if
+         end do
+      else
+         cnt = 0
+         do k = 1, size(names_opt)
+            if (len_trim(names_opt(k)) > 0) then
+               cnt = cnt + 1
+               if (cnt == i - n) then
+                  nm = names_opt(k)
+                  return
+               end if
+            end if
+         end do
+      end if
+   end subroutine pick_name
+
+   subroutine ledger_book_stage(wst)
+      ! one stage of an explicit trial: stage-weighted sums of the listed diagnostics (rates per day) per box
+      real(rk), intent(in) :: wst
+      real(rk), pointer :: pd(:,:), ph(:)
+      integer :: i, b
+      do i = 1, led_n
+         if (led_idx(i) == 0) cycle
+         pd => model%get_interior_diagnostic_data(led_idx(i))
+         if (.not. associated(pd)) call fatal('ledger_book_stage', 'no data for ledger diagnostic '//trim(led_name(i)))
+         do b = 1, nbox
+            led_acc(b, i) = led_acc(b, i) + wst*sum(vol(kb(b):nlayer, b)*pd(kb(b):nlayer, b))/area(b)
+         end do
+      end do
+      do i = 1, led_hz_n
+         if (led_hz_idx(i) == 0) cycle
+         ph => model%get_horizontal_diagnostic_data(led_hz_idx(i))
+         if (.not. associated(ph)) call fatal('ledger_book_stage', 'no data for ledger diagnostic '//trim(led_hz_name(i)))
+         led_hz_acc(:, i) = led_hz_acc(:, i) + wst*ph(1:nbox)
+      end do
+   end subroutine ledger_book_stage
+
+   subroutine ledger_face_inventory(inv)
+      ! inventory per box area of the listed states below the face (layers counted from the surface: the ledger_face_layer
+      ! layers above the face are excluded): sum(thickness x concentration) over the slots kb .. nlayer - ledger_face_layer
+      real(rk), intent(out) :: inv(nbox, led_face_n)
+      integer :: i, b, k0, k1, k
+      inv = 0.0_rk
+      do i = 1, led_face_n
+         if (led_face_idx(i) == 0) cycle
+         do b = 1, nbox
+            k0 = kb(b)
+            k1 = nlayer - ledger_face_layer
+            do k = k0, k1
+               inv(b, i) = inv(b, i) + thick(k, b)*cc(cell(k, b), led_face_idx(i))
+            end do
+         end do
+      end do
+   end subroutine ledger_face_inventory
+
+   subroutine ledger_face_begin()
+      if (led_face_n > 0) call ledger_face_inventory(led_face_before)
+   end subroutine ledger_face_begin
+
+   subroutine ledger_face_end()
+      real(rk) :: after(nbox, led_face_n)
+      if (led_face_n == 0) return
+      call ledger_face_inventory(after)
+      led_face_cum = led_face_cum + (after - led_face_before)
+   end subroutine ledger_face_end
+   !<--- jsasaki 2026-11-28
 
    ! ---------------------------------------------------------------------------------------------------------------
    subroutine initialize_state()
@@ -406,6 +644,7 @@ contains
          end block
       end if
       !<--- jsasaki 2026-11-22
+      if (led_n + led_hz_n > 0 .and. record_fluxes .and. in_step) call ledger_book_stage(wst)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
    end subroutine rhs_impl
    !<--- jsasaki 2026-11-22
 
@@ -600,6 +839,8 @@ contains
          sflux_acc = 0.0_rk
          bflux_acc = 0.0_rk
          if (idiag_book > 0) book_acc = 0.0_rk   ! jsasaki 2026-11-22: muse-ersem-box review r3 #5
+         if (led_n > 0) led_acc = 0.0_rk         ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
+         if (led_hz_n > 0) led_hz_acc = 0.0_rk
       end if
       if (len_trim(gate_trace) > 0) call trace_trial(t0, h, 0)   ! jsasaki 2026-11-23: G3 trace, pre-state
       box_step_len = h   ! jsasaki 2026-11-23: sulfur_unification.md 4.2
@@ -669,6 +910,10 @@ contains
          sflux_cq = sflux_cq + h*sflux_acc
          bflux_cq = bflux_cq + h*bflux_acc
          if (idiag_book > 0) book_cum = book_cum + h*book_acc   ! jsasaki 2026-11-22: muse-ersem-box review r3 #5
+         !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the diagnostics are rates per day; h is in seconds
+         if (led_n > 0) led_cum = led_cum + (h/86400.0_rk)*led_acc
+         if (led_hz_n > 0) led_hz_cum = led_hz_cum + (h/86400.0_rk)*led_hz_acc
+         !<--- jsasaki 2026-11-28
       end if
    end subroutine
 

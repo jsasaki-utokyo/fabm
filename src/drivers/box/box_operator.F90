@@ -13,6 +13,10 @@ module box_operator
           read_initial_volume, check_volume_drift
 
    integer :: ncid = -1, ncid_x = -1
+   !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: optional shear file (the boxtool shear sidecar)
+   integer :: ncid_s = -1, id_ssq = -1, id_seps = -1
+   public open_shear
+   !<--- jsasaki 2026-11-28
    integer :: id_vol, id_qab, id_qba, id_wup, id_wdn, id_kc, id_qriv, id_qpe, id_temp, id_salt, id_rho
    integer :: id_swrad, id_wind, id_taub, id_tair, id_pair, id_hx = -1
    ! jsasaki 2026-11-22: review r1 #8: optional q_wctol, q_handover (boxtool 0.2); -1 when absent
@@ -212,6 +216,82 @@ contains
       ndummy = 0
    end subroutine open_operator
 
+   !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2 and I-G5: the shear file must carry the operator's record clock
+   ! (every boundary time bit equal, the same time units), box count and order (names, when both files have them) and
+   ! layer count; the two moments are read per record in load_record (piecewise constant per record, no extrapolation)
+   subroutine open_shear(path)
+      character(len=*), intent(in) :: path
+      real(rk), allocatable :: ts(:), to(:)
+      character(len=256) :: us, uo
+      character(len=:), allocatable :: nm_s(:), nm_o(:)
+      integer :: strdim_s, strdim_o, iv_s, iv_o, ios_s, ios_o, dimids(2), b
+      logical :: names_ok
+
+      call check(nf90_open(path, nf90_nowrite, ncid_s, cache_size=op_cache_bytes, cache_nelems=1009, &
+                 cache_preemption=0.75), 'open '//trim(path))
+      if (dimlen(ncid_s, 'rec') /= nrec .or. dimlen(ncid_s, 'box') /= nbox .or. dimlen(ncid_s, 'layer') /= nlayer) &
+         call fatal('open_shear', 'shear file: rec, box and layer must equal the operator''s')
+      if (dimlen(ncid_s, 'time') /= nrec + 1) call fatal('open_shear', 'shear file: time must have rec+1 values')
+      allocate(ts(nrec + 1), to(nrec + 1))
+      call check(nf90_get_var(ncid_s, varid(ncid_s, 'time'), ts), 'shear time')
+      call check(nf90_get_var(ncid, varid(ncid, 'time'), to), 'operator time')
+      if (any(ts /= to)) call fatal('open_shear', 'shear file: the record boundaries differ from the operator''s clock')
+      us = ''; uo = ''
+      call check(nf90_get_att(ncid_s, varid(ncid_s, 'time'), 'units', us), 'shear time units')
+      call check(nf90_get_att(ncid, varid(ncid, 'time'), 'units', uo), 'operator time units')
+      if (trim(us) /= trim(uo)) call fatal('open_shear', 'shear file: time units differ from the operator''s')
+      ! box order: names, when both files carry them (char (box, name_strlen))
+      ios_s = nf90_inq_varid(ncid_s, 'box_name', iv_s)
+      ios_o = nf90_inq_varid(ncid, 'box_name', iv_o)
+      if (ios_s == nf90_noerr .and. ios_o == nf90_noerr) then
+         call check(nf90_inquire_variable(ncid_s, iv_s, dimids=dimids), 'shear box_name')
+         call check(nf90_inquire_dimension(ncid_s, dimids(1), len=strdim_s), 'shear box_name')
+         call check(nf90_inquire_variable(ncid, iv_o, dimids=dimids), 'operator box_name')
+         call check(nf90_inquire_dimension(ncid, dimids(1), len=strdim_o), 'operator box_name')
+         allocate(character(len=strdim_s) :: nm_s(nbox))
+         allocate(character(len=strdim_o) :: nm_o(nbox))
+         call check(nf90_get_var(ncid_s, iv_s, nm_s), 'shear box_name')
+         call check(nf90_get_var(ncid, iv_o, nm_o), 'operator box_name')
+         names_ok = .true.
+         do b = 1, nbox
+            if (trim(adjustl(nm_s(b))) /= trim(adjustl(nm_o(b)))) names_ok = .false.
+         end do
+         if (.not. names_ok) call fatal('open_shear', 'shear file: box names or order differ from the operator''s')
+      else
+         call logmsg('shear file: box names not compared (one of the files has no box_name)')
+      end if
+      id_ssq = varid(ncid_s, 'sqrt_dissipation')
+      id_seps = varid(ncid_s, 'dissipation')
+      allocate(shear_sqrt(nlayer, nbox), shear_eps(nlayer, nbox))
+      shear_sqrt = 0.0_rk
+      shear_eps = 0.0_rk
+      shear_active = .true.
+      call logmsg('shear file: '//trim(path))
+   end subroutine open_shear
+
+   subroutine load_shear(r)
+      integer, intent(in) :: r
+      real(rk) :: a2(nlayer, nbox)
+      integer :: b, l
+      call check(nf90_get_var(ncid_s, id_ssq, a2, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'sqrt_dissipation')
+      do b = 1, nbox
+         do l = 1, kbot(b)
+            if (.not. (a2(l, b) >= 0.0_rk .and. a2(l, b) <= huge(1.0_rk))) &
+               call fatal('load_shear', 'sqrt_dissipation must be finite and >= 0 in every wet layer')
+         end do
+      end do
+      call layers_to_slots(a2, shear_sqrt)
+      call check(nf90_get_var(ncid_s, id_seps, a2, start=(/1, 1, r/), count=(/nlayer, nbox, 1/)), 'dissipation')
+      do b = 1, nbox
+         do l = 1, kbot(b)
+            if (.not. (a2(l, b) >= 0.0_rk .and. a2(l, b) <= huge(1.0_rk))) &
+               call fatal('load_shear', 'dissipation must be finite and >= 0 in every wet layer')
+         end do
+      end do
+      call layers_to_slots(a2, shear_eps)
+   end subroutine load_shear
+   !<--- jsasaki 2026-11-28
+
    subroutine read_initial_volume(t)
       ! driver volume at the start time: the file volume at the boundary at or before t, advanced is not needed
       ! because the start must be a record boundary (checked by the caller)
@@ -333,6 +413,7 @@ contains
          if (any(rh_exch < 0.0_rk)) call fatal('load_record', 'h_exch must be >= 0')
          rh_exch = rh_exch/dt
       end if
+      if (shear_active) call load_shear(r)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
       current_rec = r
    end subroutine load_record
 
@@ -359,7 +440,8 @@ contains
    subroutine close_operator()
       if (ncid /= -1) call check(nf90_close(ncid), 'close operator')
       if (ncid_x /= -1) call check(nf90_close(ncid_x), 'close exchange file')
-      ncid = -1; ncid_x = -1
+      if (ncid_s /= -1) call check(nf90_close(ncid_s), 'close shear file')   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
+      ncid = -1; ncid_x = -1; ncid_s = -1
    end subroutine
 
 end module box_operator
