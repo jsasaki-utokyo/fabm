@@ -139,8 +139,14 @@ contains
       ! cumulative, as its own series for the reconciliation of the source ledger; defined before the output file is created
       if (ledger_harvest) then
          harv_n = ndep
-         allocate(harv_name(harv_n), harv_cum(nbox, harv_n))
+         allocate(harv_name(harv_n), harv_units(harv_n), harv_cum(nbox, harv_n))
          harv_name = dep_pool(1:ndep)
+         harv_units = 'n/a'
+         do k = 1, harv_n
+            do b = 1, n_bt
+               if (model%bottom_state_variables(b)%name == dep_pool(k)) harv_units(k) = model%bottom_state_variables(b)%units
+            end do
+         end do
          harv_cum = 0.0_rk
       end if
       !<--- jsasaki 2026-11-28

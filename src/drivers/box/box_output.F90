@@ -6,7 +6,7 @@ module box_output
    use box_shared
    use box_fabm, only: model, n_int, n_bt, n_sf, numc, ncq, cc, cq_names, cq_units, &
                        led_n, led_hz_n, led_face_n, harv_n, led_name, led_hz_name, led_face_name, harv_name, led_units, &
-                       led_hz_units, led_cum, led_hz_cum, led_face_cum, harv_cum   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
+                       led_hz_units, led_face_units, harv_units, led_cum, led_hz_cum, led_face_cum, harv_cum   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
 
    implicit none
 
@@ -149,21 +149,21 @@ contains
       ! start); none when the ledger is off, so the file is unchanged
       allocate(v_led(led_n), v_ledhz(led_hz_n), v_ledface(led_face_n), v_harv(harv_n))
       do j = 1, led_n
-         call def_var('ledger_'//trim(led_name(j)), d2, trim(led_units(j))//' m d', 'cumulative accepted-stage integral of '// &
+         call def_var('ledger_'//trim(led_name(j)), d2, trim(led_units(j))//'', 'cumulative accepted-stage integral of '// &
                       trim(led_name(j))//' (volume-weighted V/A, per box area, rate per day x stage length in days)', v_led(j))
       end do
       do j = 1, led_hz_n
-         call def_var('ledger_hz_'//trim(led_hz_name(j)), d2, trim(led_hz_units(j))//' d', &
+         call def_var('ledger_hz_'//trim(led_hz_name(j)), d2, trim(led_hz_units(j))//'', &
                       'cumulative accepted-stage integral of '//trim(led_hz_name(j))//' (rate per day x stage length in days)', &
                       v_ledhz(j))
       end do
       do j = 1, led_face_n
-         call def_var('ledger_face_'//trim(led_face_name(j)), d2, 'state units m', &
+         call def_var('ledger_face_'//trim(led_face_name(j)), d2, trim(led_face_units(j)), &
                       'cumulative inventory change of '//trim(led_face_name(j))// &
                       ' below the face in the sinking steps (sum thickness x concentration, per box area)', v_ledface(j))
       end do
       do j = 1, harv_n
-         call def_var('ledger_harvest_'//trim(harv_name(j)), d2, 'receiver units', &
+         call def_var('ledger_harvest_'//trim(harv_name(j)), d2, trim(harv_units(j)), &
                       'cumulative amount harvested from the receiver '//trim(harv_name(j))//' by the bed steps (per box area)', &
                       v_harv(j))
       end do

@@ -96,7 +96,7 @@ module box_fabm
    integer, public :: led_n = 0, led_hz_n = 0, led_face_n = 0, harv_n = 0
    character(len=128), allocatable, public :: led_name(:), led_hz_name(:), led_face_name(:)
    character(len=64),  allocatable, public :: harv_name(:)
-   character(len=128), allocatable, public :: led_units(:), led_hz_units(:)
+   character(len=128), allocatable, public :: led_units(:), led_hz_units(:), led_face_units(:), harv_units(:)
    integer, allocatable :: led_idx(:), led_hz_idx(:), led_face_idx(:)
    real(rk), allocatable, public :: led_cum(:,:), led_hz_cum(:,:), led_face_cum(:,:), harv_cum(:,:)   ! (nbox, n) / (n, nbox)
    real(rk), allocatable :: led_acc(:,:), led_hz_acc(:,:), led_face_before(:,:)
@@ -338,7 +338,7 @@ contains
          call pick_name(ledger_names, ledger_names_opt, i, n, nm)
          led_name(i) = nm
          led_idx(i) = 0
-         led_units(i) = ''
+         led_units(i) = 'n/a (structural zero)'
          found = .false.
          do j = 1, size(model%interior_diagnostic_variables)
             if (model%interior_diagnostic_variables(j)%name == trim(nm)) then
@@ -346,7 +346,7 @@ contains
                   call fatal('init_ledger', 'ledger diagnostic '//trim(nm)//' cannot be stored (output_none)')
                model%interior_diagnostic_variables(j)%save = .true.
                led_idx(i) = j
-               led_units(i) = model%interior_diagnostic_variables(j)%units
+               led_units(i) = integrated_units(model%interior_diagnostic_variables(j)%units)
                found = .true.
             end if
          end do
@@ -368,7 +368,7 @@ contains
          call pick_name(ledger_hz_names, ledger_hz_names_opt, i, n, nm)
          led_hz_name(i) = nm
          led_hz_idx(i) = 0
-         led_hz_units(i) = ''
+         led_hz_units(i) = 'n/a (structural zero)'
          found = .false.
          do j = 1, size(model%horizontal_diagnostic_variables)
             if (model%horizontal_diagnostic_variables(j)%name == trim(nm)) then
@@ -376,7 +376,7 @@ contains
                   call fatal('init_ledger', 'ledger diagnostic '//trim(nm)//' cannot be stored (output_none)')
                model%horizontal_diagnostic_variables(j)%save = .true.
                led_hz_idx(i) = j
-               led_hz_units(i) = model%horizontal_diagnostic_variables(j)%units
+               led_hz_units(i) = integrated_units(model%horizontal_diagnostic_variables(j)%units)
                found = .true.
             end if
          end do
@@ -392,16 +392,18 @@ contains
       n = count(len_trim(ledger_face_states) > 0)
       nopt = count(len_trim(ledger_face_states_opt) > 0)
       led_face_n = n + nopt
-      allocate(led_face_name(led_face_n), led_face_idx(led_face_n))
+      allocate(led_face_name(led_face_n), led_face_idx(led_face_n), led_face_units(led_face_n))
       do i = 1, led_face_n
          opt = i > n
          call pick_name(ledger_face_states, ledger_face_states_opt, i, n, nm)
          led_face_name(i) = nm
          led_face_idx(i) = 0
+         led_face_units(i) = 'n/a (structural zero)'
          found = .false.
          do j = 1, size(model%interior_state_variables)
             if (model%interior_state_variables(j)%name == trim(nm)) then
                led_face_idx(i) = j
+               led_face_units(i) = integrated_units(model%interior_state_variables(j)%units)
                found = .true.
             end if
          end do
@@ -417,6 +419,19 @@ contains
       if (led_n + led_hz_n + led_face_n > 0) &
          call logmsg('ledger: accepted-stage booking of the listed diagnostics and the sinking-face inventory change is ON')
    end subroutine init_ledger
+
+   function integrated_units(u) result(r)   ! jsasaki 2026-11-28: review r1 #2: units of a ledger series: the rate per day x day, volume rates x m (per area)
+      character(len=*), intent(in) :: u
+      character(len=128) :: r
+      integer :: n, k
+      r = trim(u)
+      n = len_trim(r)
+      if (n >= 2) then
+         if (r(n-1:n) == '/d') r = r(1:n-2)
+      end if
+      k = index(r, '/m^3')
+      if (k > 0) r = r(1:k-1)//'/m^2'//r(k+4:)
+   end function integrated_units
 
    subroutine pick_name(names, names_opt, i, n, nm)
       ! the i-th ledger name: the first n from the required list, the rest from the optional list

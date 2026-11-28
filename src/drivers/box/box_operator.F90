@@ -254,7 +254,8 @@ contains
          call check(nf90_get_var(ncid, iv_o, nm_o), 'operator box_name')
          names_ok = .true.
          do b = 1, nbox
-            if (trim(adjustl(nm_s(b))) /= trim(adjustl(nm_o(b)))) names_ok = .false.
+            ! jsasaki 2026-11-28: the fixed-length NetCDF char arrays are padded with char(0): compare the names up to the first char(0)
+            if (trim(adjustl(nm_s(b)(1:name_len(nm_s(b))))) /= trim(adjustl(nm_o(b)(1:name_len(nm_o(b)))))) names_ok = .false.
          end do
          if (.not. names_ok) call fatal('open_shear', 'shear file: box names or order differ from the operator''s')
       else
@@ -268,6 +269,18 @@ contains
       shear_active = .true.
       call logmsg('shear file: '//trim(path))
    end subroutine open_shear
+
+   integer function name_len(s)   ! jsasaki 2026-11-28: length of s up to the first char(0) (NetCDF char arrays), at least 0
+      character(len=*), intent(in) :: s
+      integer :: i
+      name_len = len(s)
+      do i = 1, len(s)
+         if (s(i:i) == char(0)) then
+            name_len = i - 1
+            return
+         end if
+      end do
+   end function name_len
 
    subroutine load_shear(r)
       integer, intent(in) :: r
