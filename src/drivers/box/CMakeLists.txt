@@ -106,7 +106,12 @@ if(FABM_BOX_MUSE)
   # copies in the build tree with the module renamed (CMake's module scanner does not see preprocessor renames);
   # the MUSE source itself is never modified
   set(_muse_srcs)
-  foreach(_f sed_grid sed_network_c benthos_shared_laws sed_network_x sed_monolithic sed_transport mpb_migration
+  # jsasaki 2026-12-03: source unification: the rev53/rev54 engine adds o2law53 (module o2law53_config, used by sed_network_x)
+  set(_muse_opt)
+  if(EXISTS "${MUSE_SOURCE_DIR}/o2law53.F90")
+    list(APPEND _muse_opt o2law53)
+  endif()
+  foreach(_f sed_grid sed_network_c benthos_shared_laws ${_muse_opt} sed_network_x sed_monolithic sed_transport mpb_migration
              muse_engine)
     file(READ "${MUSE_SOURCE_DIR}/${_f}.F90" _txt)
     string(REPLACE "benthos_shared_laws" "muse_benthos_shared_laws" _txt "${_txt}")
