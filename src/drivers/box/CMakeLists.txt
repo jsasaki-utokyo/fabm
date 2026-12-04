@@ -94,11 +94,12 @@ endif()
 
 # jsasaki 2026-11-22: muse-ersem-box (TB-FVCOM box-ersem/docs/muse_ersem_box.md): the MUSE bed under every box, one
 # MPI rank per bed column (benthic_model = 'muse'). Default OFF: the serial driver is unchanged. The MUSE sources are
-# compiled from MUSE_SOURCE_DIR (default: the s51c6 snapshot) with the s51c6 build definitions; MUSE's module
+# compiled from MUSE_SOURCE_DIR (default: the muse main checkout, src/) with the s51c6 build definitions; MUSE's module
 # benthos_shared_laws (a superset of ERSEM's module of that name) is renamed in build-tree copies of the sources.
 option(FABM_BOX_MUSE "MUSE bed columns on MPI ranks (benthic_model = 'muse')" OFF)
 if(FABM_BOX_MUSE)
-  set(MUSE_SOURCE_DIR "$ENV{WORK_DIR}/Github/muse/docs/carb_s10m/rev51/source/src" CACHE PATH "MUSE engine sources")
+  # jsasaki 2026-12-04: source unification: default to the muse main checkout's src (the rev51 snapshot was the old default)
+  set(MUSE_SOURCE_DIR "$ENV{WORK_DIR}/Github/muse/src" CACHE PATH "MUSE engine sources")
   if(NOT EXISTS "${MUSE_SOURCE_DIR}/muse_engine.F90")
     message(FATAL_ERROR "MUSE_SOURCE_DIR=${MUSE_SOURCE_DIR} has no muse_engine.F90")
   endif()
