@@ -116,6 +116,18 @@ contains
       read (u, nml=box_output, iostat=ios)
       if (ios > 0) call fatal('read_config', 'error reading namelist box_output in '//trim(path))
       close (u)
+      ! jsasaki 2026-12-08: portable run directories (TB-FVCOM box-ersem, two machines): a path may start with
+      ! $WORK_DIR/ or ${WORK_DIR}/, expanded here from the environment; any other path is used as written
+      call expand_work_dir(operator_file)
+      call expand_work_dir(fabm_yaml)
+      call expand_work_dir(exchange_file)
+      call expand_work_dir(bc_file)
+      call expand_work_dir(init_file)
+      call expand_work_dir(benthic_config)
+      call expand_work_dir(shear_file)
+      call expand_work_dir(output_file)
+      call expand_work_dir(budget_file)
+      call expand_work_dir(gate_trace)
 
       if (dt_bio <= 0.0_rk) call fatal('read_config', 'dt_bio must be positive')
       if (max_courant <= 0.0_rk .or. max_courant > 1.0_rk) call fatal('read_config', 'max_courant must be in (0, 1]')
@@ -151,6 +163,25 @@ contains
       if (output_interval < dt_bio) call fatal('read_config', 'output_interval must be >= dt_bio')
       if (abs(output_interval/dt_bio - nint(output_interval/dt_bio)) > 1.0e-9_rk) &
          call fatal('read_config', 'output_interval must be a multiple of dt_bio')
+   end subroutine
+
+   ! jsasaki 2026-12-08: replace a leading $WORK_DIR/ or ${WORK_DIR}/ by the environment variable WORK_DIR; stop when it
+   ! is not set or the expanded path does not fit
+   subroutine expand_work_dir(path)
+      character(len=pathlen), intent(inout) :: path
+      character(len=pathlen) :: root
+      integer :: n, status, skip
+      if (index(path, '$WORK_DIR/') == 1) then
+         skip = len('$WORK_DIR')
+      else if (index(path, '${WORK_DIR}/') == 1) then
+         skip = len('${WORK_DIR}')
+      else
+         return
+      end if
+      call get_environment_variable('WORK_DIR', root, length=n, status=status)
+      if (status /= 0 .or. n == 0) call fatal('read_config', trim(path)//': WORK_DIR is not set (or too long)')
+      if (n + len_trim(path) - skip > pathlen) call fatal('read_config', trim(path)//': expanded path too long')
+      path = root(1:n)//path(skip + 1:)
    end subroutine
 
 end module box_config
