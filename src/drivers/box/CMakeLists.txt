@@ -126,7 +126,10 @@ if(FABM_BOX_MUSE)
   set_property(TARGET box_muse_engine PROPERTY Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules_muse)
   add_dependencies(box_muse_engine fabm_models_ersem)
   target_include_directories(box_muse_engine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse"
-                             $<TARGET_PROPERTY:fabm_models_ersem,INTERFACE_INCLUDE_DIRECTORIES>)
+                             $<TARGET_PROPERTY:fabm_models_ersem,INTERFACE_INCLUDE_DIRECTORIES>
+                             # jsasaki 2026-12-11: MUSE's own include files (sed_monolithic.F90 includes camg54.inc
+                             # since muse 81a48686); the copied sources are preprocessed in the build tree
+                             "${MUSE_SOURCE_DIR}")
   # jsasaki 2026-11-22: near-anoxia: box_muse_recon.F90 (floored reconciliation scale; test tests/test_muse_recon.F90)
   target_sources(fabm_box PRIVATE box_muse_cfg.F90 box_muse_server.F90 box_muse_recon.F90 box_muse.F90)
   target_compile_definitions(fabm_box PRIVATE BOX_MUSE S10M_F S46_B S46_F S46_OM4)
