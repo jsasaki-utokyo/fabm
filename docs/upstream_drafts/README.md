@@ -74,7 +74,8 @@ reports how often it sub-stepped and clipped. Upstream it would have to be an op
 
 - `src/drivers/box` itself: tied to the MUSE sediment engine and to this project; keep it in its own repository once
   PR 4 is accepted.
-- `akvaplan/tracer` `c_initial`: redundant, the `initialization:` section of fabm.yaml already sets initial values.
+- `akvaplan/tracer` `c_initial`: redundant with the `initialization:` section of fabm.yaml, but kept in the fork while
+  TB-FVCOM `box-ersem/closure/m5d.py` writes it (58e5ea51).
 - `cmake_minimum_required(VERSION 3.22)` in `src/drivers/0d/CMakeLists.txt`: not needed.
 - tracked PDFs and the site build scripts: not FABM content. The 31 PDFs (printed FABM wiki pages and source
   listings, all regenerable) were untracked in c7526cfc; `*.pdf` is ignored. A pull of c7526cfc on another machine
