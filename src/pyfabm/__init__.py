@@ -22,11 +22,11 @@ from typing import (
 )
 
 # typing.Final not available in Python 3.7
+from typing import Any
+
 try:
     from typing import Final, SupportsIndex
 except ImportError:
-    from typing import Any
-
     Final = SupportsIndex = Any  # type: ignore
 
 try:
@@ -42,7 +42,6 @@ except ImportError:
     print("Unable to import NumPy. Please ensure it is installed.")
     sys.exit(1)
 import numpy.typing as npt
-
 
 LOG_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
 
@@ -1069,7 +1068,7 @@ class SubModel(object):
 class Model(object):
     def __init__(
         self,
-        path: Union[str, dict] = "fabm.yaml",
+        path: Union[str, dict, os.PathLike] = "fabm.yaml",
         shape: Tuple[int, ...] = (),
         libname: Optional[str] = None,
         start: Optional[Tuple[int, ...]] = None,
@@ -1081,13 +1080,23 @@ class Model(object):
             import yaml
             import io
 
+            class Dumper(yaml.SafeDumper):
+                pass
+
+            def _none_representer(self: Dumper, _: None) -> Any:
+                return self.represent_scalar("tag:yaml.org,2002:null", "")
+
+            Dumper.add_representer(type(None), _none_representer)
+
             with tempfile.NamedTemporaryFile(
                 suffix=".yaml", prefix="fabm", delete=False
             ) as f:
                 with io.TextIOWrapper(f, encoding="ascii") as wrapper:
-                    yaml.safe_dump(path, wrapper)
+                    yaml.dump(path, wrapper, Dumper=Dumper)
                 path = f.name
             delete = True
+        else:
+            path = os.fspath(path)
 
         if libname is None:
             # Pick one of the built-in FABM libraries (0D or 1D)
@@ -1285,9 +1294,11 @@ class Model(object):
     def getSubModel(self, name: str) -> SubModel:
         return SubModel(self, name)
 
-    def save_settings(self, path: str, display: int = DISPLAY_NORMAL):
+    def save_settings(
+        self, path: Union[str, os.PathLike], display: int = DISPLAY_NORMAL
+    ):
         """Write model configuration to yaml file"""
-        self.fabm.save_settings(self.pmodel, path.encode("ascii"), display)
+        self.fabm.save_settings(self.pmodel, os.fspath(path).encode("ascii"), display)
 
     def _save_state(self) -> Tuple[Mapping[str, np.ndarray], Mapping[str, np.ndarray]]:
         environment = {}

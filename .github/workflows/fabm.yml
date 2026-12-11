@@ -9,7 +9,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       matrix:
-        version: [9, 10, 11, 12, 13, 14]
+        version: [11, 12, 13, 14]
         os: [ubuntu-latest]
         cmake_args: ["-DFABM_EXTRA_INSTITUTES=template"]
         # include:
@@ -35,7 +35,7 @@ jobs:
       FFLAGS: -fcheck=all
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ">=3.7"
       - name: Install Python dependencies
@@ -45,7 +45,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install gfortran-${{ matrix.version }}
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -56,7 +56,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     strategy:
       matrix:
-        version: [7, 8]
+        gfortran: ["gfortran_linux-64=7", "gfortran_linux-64=8", "-c conda-forge gfortran=9", "-c conda-forge gfortran=10"]
       fail-fast: false
     runs-on: ubuntu-latest
     defaults:
@@ -64,23 +64,25 @@ jobs:
         shell: bash -el {0}
     steps:
       - name: Set up Python with conda
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@v4
         with:
           auto-update-conda: true
           channels: defaults
           conda-remove-defaults: "true"
       - name: Install compiler and Python dependencies
-        run: conda install gfortran_linux-64=${{ matrix.version }} pip pyyaml
+        run: conda install ${{ matrix.gfortran }} pip pyyaml
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
+      - name: Show gfortran version
+        run: ${GFORTRAN:-gfortran} --version
       - name: Run all test cases with host emulators
-        run: python util/developers/run_all_testcases.py harness --show_logs --compiler $GFORTRAN ${{ matrix.cmake_args }}
+        run: python util/developers/run_all_testcases.py harness --show_logs --compiler ${GFORTRAN:-gfortran} ${{ matrix.cmake_args }}
         env:
           FFLAGS: -fcheck=all
       - name: Run all test cases with pyfabm
-        run: python util/developers/run_all_testcases.py pyfabm --show_logs --compiler $GFORTRAN ${{ matrix.cmake_args }}
+        run: python util/developers/run_all_testcases.py pyfabm --show_logs --compiler ${GFORTRAN:-gfortran} ${{ matrix.cmake_args }}
         env:
           FFLAGS: -fcheck=all
   ifort:
@@ -105,7 +107,7 @@ jobs:
       FFLAGS: -check all
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ">=3.7"
       - name: Install Python dependencies
@@ -115,7 +117,7 @@ jobs:
           wget --no-verbose ${{ matrix.url_dir }}/l_fortran-compiler_p_${{ matrix.version }}_offline.sh
           /bin/sh l_fortran-compiler_p_${{ matrix.version }}_offline.sh -a --silent --cli --install-dir ${HOME}/intel --eula accept
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -139,8 +141,8 @@ jobs:
             fflags: -check all,nouninit,nocontiguous
               # nouninit because https://community.intel.com/t5/Intel-Fortran-Compiler/ifx-missing-clang-rt-msan-to-link-Fortran-program-in-debug-build/m-p/1536555
               # nocontiguous because spurious errors occur when assigning null() to contiguous pointers, see https://community.intel.com/t5/Intel-Fortran-Compiler/ifx-2024-0-2-runtime-error-about-non-contiguous-target/m-p/1583909
-          #- version: "l_fortran-compiler_p_2024.0.2.28"
-          #  url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/41df6814-ec4b-4698-a14d-421ee2b02aa7"
+          # - version: "l_fortran-compiler_p_2024.0.2.28"
+          #   url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/41df6814-ec4b-4698-a14d-421ee2b02aa7"
           # - version: "l_fortran-compiler_p_2024.2.0.426"
           #   url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/801143de-6c01-4181-9911-57e00fe40181"
           #   fflags: -check all,nouninit,nocontiguous
@@ -149,14 +151,17 @@ jobs:
           # - version: "intel-fortran-compiler-2025.2.0.534"
           #   url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/2c69ab6a-dfff-4d8f-ae1c-8368c79a1709"
           #   fflags: -check all
-          - version: "intel-fortran-compiler-2025.3.2.25"
-            url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/3e53d136-2870-4836-adb1-892b558fa34a"
+          # - version: "intel-fortran-compiler-2025.3.2.25"
+          #   url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/3e53d136-2870-4836-adb1-892b558fa34a"
+          #   fflags: -check all
+          - version: "intel-fortran-compiler-2026.0.0.573"
+            url_dir: "https://registrationcenter-download.intel.com/akdlm/IRC_NAS/176ca159-bee8-44f2-9164-db26f95de382"
             fflags: -check all
       fail-fast: false
     runs-on: ubuntu-latest
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ">=3.7"
       - name: Install Python dependencies
@@ -166,7 +171,7 @@ jobs:
           wget --no-verbose ${{ matrix.url_dir }}/${{ matrix.version }}_offline.sh
           /bin/sh ${{ matrix.version }}_offline.sh -a --silent --cli --install-dir ${HOME}/intel --eula accept
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -199,15 +204,18 @@ jobs:
           #  exe: nvhpc_2024_245_Linux_x86_64_cuda_12.4
           # - version: "25.5" # released 2025-05
           #   exe: nvhpc_2025_255_Linux_x86_64_cuda_12.9
-          - version: "25.9" # released 2025-09
-            exe: nvhpc_2025_259_Linux_x86_64_cuda_13.0
+          # - version: "25.9" # released 2025-09
+          #   exe: nvhpc_2025_259_Linux_x86_64_cuda_13.0
+          - version: "26.3" # released 2026-03
+            exe: nvhpc_2026_263_Linux_x86_64_cuda_13.1
+            fflags: -tp=px  # to try and avoid illegal instruction errors, see https://forums.developer.nvidia.com/t/nvfortran-ignores-options-to-compile-without-avx2-instructions-sandybridge-processor/366224
       fail-fast: false
     runs-on: ubuntu-latest
     env:
-      FFLAGS: -Mbounds -Mchkptr
+      FFLAGS: ${{ matrix.fflags }} -Mbounds -Mchkptr
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ">=3.7"
       - name: Install Python dependencies
@@ -229,8 +237,16 @@ jobs:
           NVHPC_SILENT: true
           NVHPC_INSTALL_DIR: /home/runner/nvhpc
           NVHPC_INSTALL_TYPE: single
+      - name: Install patchelf and use it to patch NVIDIA libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install patchelf
+          for file in $(find /home/runner/nvhpc -name libnvomp.so); do
+            echo "Patching $file"
+            sudo patchelf --clear-execstack $file
+          done
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -252,15 +268,17 @@ jobs:
           #   url_dir: https://download.amd.com/developer/eula/aocc/aocc-4-1
           - version: "4.2.0" # released 2024-02-27 (LLVM 16.0.3)
             url_dir: https://download.amd.com/developer/eula/aocc/aocc-4-2
-          # - version: "5.0.0" # released 2024-10-10 (LLVM 17.0.6)  # Broken! See email discussion wiht AMD support Feb 2025
+          # - version: "5.0.0" # released 2024-10-10 (LLVM 17.0.6)  # Broken! See email discussion with AMD support Feb 2025
           #   url_dir: https://download.amd.com/developer/eula/aocc/aocc-5-0
-          - version: "5.1.0" # released 2026-01-02 (LLVM 17.0.6)
-            url_dir: https://download.amd.com/developer/eula/aocc/aocc-5-1
+          # - version: "5.1.0" # released 2026-01-02 (LLVM 17.0.6)    # Fixed 5.0.0 issue
+          #   url_dir: https://download.amd.com/developer/eula/aocc/aocc-5-1
+          - version: "5.2.0" # released 2026-05-12 (LLVM 17.0.6)
+            url_dir: https://download.amd.com/developer/eula/aocc/aocc-5-2
       fail-fast: false
     runs-on: ubuntu-latest
     steps:
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ">=3.7"
       - name: Install Python dependencies
@@ -273,7 +291,7 @@ jobs:
           rm aocc-compiler-${{ matrix.version }}.tar
           ./aocc-compiler-${{ matrix.version }}/install.sh
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -302,15 +320,15 @@ jobs:
       CMAKE_GENERATOR: Ninja
       FFLAGS: -fno-vectorize -fno-slp-vectorize  # -fno-vectorize requires flang 21 and later
     steps:
-      - uses: conda-incubator/setup-miniconda@v3
+      - uses: conda-incubator/setup-miniconda@v4
         with:
           auto-update-conda: true
           channels: conda-forge
           conda-remove-defaults: "true"
       - name: Install Python dependencies
-        run: conda install pyyaml flang>=21.0 ninja c-compiler flang-rt_win-64
+        run: conda install pyyaml flang=22 ninja c-compiler flang-rt_win-64=22  # <21 does not work, 23 seems currently broken (cannot find iso_c_binding)
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Run all test cases with host emulators
@@ -335,11 +353,11 @@ jobs:
         shell: bash -el {0}
     steps:
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Set up Python ${{ matrix.python-version }} with conda
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@v4
         with:
           auto-update-conda: true
           python-version: ${{ matrix.python-version }}
@@ -357,9 +375,9 @@ jobs:
           for f in testcases/*.yaml; do fabm_describe_model $f; done
           for f in testcases/*.yaml; do fabm_complete_yaml --add_missing $f; done
       - name: Run notebooks
-        if: matrix.python-version != '3.7'  # due to https://github.com/conda-forge/webcolors-feedstock/issues/26
+        if: matrix.python-version != '3.7' && matrix.python-version != '3.8'  # no <=3.8 because we need pandas>2.1 for https://pandas.pydata.org/pandas-docs/stable/reference/api/pandas.io.formats.style.Styler.map.html, plus no 3.7 due to https://github.com/conda-forge/webcolors-feedstock/issues/26
         run: |
-          conda install ipython jupyterlab ipympl matplotlib-base scipy
+          conda install ipython jupyterlab ipympl matplotlib-base scipy pandas
           cd testcases/python
           for f in *.ipynb; do ipython --gui tk -c "%run $f"; done
       - name: Type checking with mypy
@@ -387,11 +405,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install libnetcdff-dev
       - name: Clone FABM
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Clone GOTM
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: gotm-model/code
           ref: v6.0
@@ -410,7 +428,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Clone FABM
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Download and extract cmake
@@ -426,7 +444,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Clone FABM
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Install Ninja
@@ -445,11 +463,11 @@ jobs:
         shell: bash -el {0}
     steps:
       - name: Clone repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           submodules: recursive
       - name: Set up Python with conda
-        uses: conda-incubator/setup-miniconda@v3
+        uses: conda-incubator/setup-miniconda@v4
         with:
           auto-update-conda: true
           environment-file: .binder/environment.yml
@@ -464,8 +482,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Clone FABM
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Build
         run: |
           cmake -S . -B build -DFABM_REAL_KIND='SELECTED_REAL_KIND(6)'
+          cmake --build build --target install
+  mixed_prec:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone FABM
+        uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -S . -B build -DFABM_REAL_KIND_INTERNAL='SELECTED_REAL_KIND(6)'
           cmake --build build --target install

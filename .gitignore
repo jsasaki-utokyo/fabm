@@ -12,7 +12,7 @@
 /src/pyfabm/*.dll
 /src/pyfabm/*.so
 /src/pyfabm/*.dylib
+*.i90
 
-
-# Ignore generated PDFs
+# Ignore generated PDFs (jsasaki fork)
 *.pdf

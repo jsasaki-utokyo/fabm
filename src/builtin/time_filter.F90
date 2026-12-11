@@ -15,7 +15,7 @@ module fabm_builtin_time_filter
    type, extends(type_global_model) :: type_interior_temporal_mean
       real(rk) :: window   ! Time period to average over (s)
       integer  :: n
-      real(rk) :: missing_value = -2.e20_rk
+      real(rk) :: missing_value = default_missing_value
       logical  :: use_incomplete_result = .false.
 
       type (type_global_interior_dependency_id) :: source
@@ -32,7 +32,7 @@ module fabm_builtin_time_filter
    type, extends(type_global_model) :: type_horizontal_temporal_mean
       real(rk) :: window   ! Time period to average over (s)
       integer  :: n
-      real(rk) :: missing_value = -2.e20_rk
+      real(rk) :: missing_value = default_missing_value
       logical  :: use_incomplete_result = .false.
 
       type (type_global_horizontal_dependency_id) :: source
@@ -56,9 +56,9 @@ module fabm_builtin_time_filter
    !end type
 
    type, extends(type_global_model) :: type_horizontal_temporal_maximum
-      real(rk) :: window                     ! Time window to compute running maximum over (s)
-      integer  :: n                          ! Number of bins to use to cover the period
-      real(rk) :: missing_value = -2.e20_rk  ! Missing value to use until the simulation has covered the window size [period]
+      real(rk) :: window                                 ! Time window to compute running maximum over (s)
+      integer  :: n                                      ! Number of bins to use to cover the period
+      real(rk) :: missing_value = default_missing_value  ! Missing value to use until the simulation has covered the window size [period]
 
       type (type_global_horizontal_dependency_id) :: source
       type (type_global_horizontal_variable_id) :: maximum
@@ -83,7 +83,7 @@ contains
       if (self%user_created) then
          call self%get_parameter(self%window, 'window', 's', 'window size')
          call self%get_parameter(self%n, 'n', '', 'number of bins')
-         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to until the full window size has been covered', default=-2e20_rk)
+         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=default_missing_value)
       end if
 
       !call self%register_dependency(self%id_input, 'source', '', 'variable for which to compute running mean')
@@ -105,7 +105,7 @@ contains
       call self%add_scalar_variable("icurrent", link=self%icurrent%link, source=source_global, output=output_none)
       self%last_exact_mean%link%target%prefill_value = 0.0_rk
       self%mean%link%target%prefill_value = self%missing_value
-      self%start_time%link%target%prefill_value = -huge(self%start_time%p)
+      self%start_time%link%target%prefill_value = -huge(0.0_rk)
       self%icurrent%link%target%prefill_value = 1.0_rk
       self%previous_value%link%target%part_of_state = .true.
       self%previous_time%link%target%part_of_state = .true.
@@ -124,7 +124,7 @@ contains
       if (self%user_created) then
          call self%get_parameter(self%window, 'window', 's', 'window size')
          call self%get_parameter(self%n, 'n', '', 'number of bins')
-         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=-2e20_rk)
+         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=default_missing_value)
       end if
 
       !call self%register_dependency(self%id_input, 'source', '', 'variable for which to compute running mean')
@@ -146,7 +146,7 @@ contains
       call self%add_scalar_variable("icurrent", link=self%icurrent%link, source=source_global, output=output_none)
       self%last_exact_mean%link%target%prefill_value = 0.0_rk
       self%mean%link%target%prefill_value = self%missing_value
-      self%start_time%link%target%prefill_value = -huge(self%start_time%p)
+      self%start_time%link%target%prefill_value = -huge(0.0_rk)
       self%icurrent%link%target%prefill_value = 1.0_rk
       self%previous_value%link%target%part_of_state = .true.
       self%previous_time%link%target%part_of_state = .true.
@@ -164,7 +164,7 @@ contains
    !
    !   call self%get_parameter(self%window, 'window', 's', 'window size')
    !   call self%get_parameter(self%n, 'n', '', 'number of bins')
-   !   call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=-2e20_rk)
+   !   call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=default_missing_value)
    !
    !   call self%register_dependency(self%id_input, 'source', '', 'variable for which to compute running mean')
    !   call self%register_diagnostic_variable(self%id_output, 'mean',  '', 'running mean')
@@ -180,7 +180,7 @@ contains
       if (self%user_created) then
          call self%get_parameter(self%window, 'window', 's', 'window size')
          call self%get_parameter(self%n, 'n', '', 'number of bins')
-         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=-2e20_rk)
+         call self%get_parameter(self%missing_value, 'missing_value', '', 'missing value to use until the full window size has been covered', default=default_missing_value)
       end if
 
       !call self%register_dependency(self%id_input, 'source', '', 'variable for which to compute running maximum')
@@ -199,7 +199,7 @@ contains
       call self%add_scalar_variable("start_time", link=self%start_time%link, source=source_global, output=output_none)
       call self%add_scalar_variable("icurrent", link=self%current%link, source=source_global, output=output_none)
       self%maximum%link%target%prefill_value = self%missing_value
-      self%start_time%link%target%prefill_value = -huge(self%start_time%p)
+      self%start_time%link%target%prefill_value = -huge(0.0_rk)
       self%current%link%target%prefill_value = 1.0_rk
       self%maximum%link%target%part_of_state = .true.
       self%previous_value%link%target%part_of_state = .true.
@@ -240,17 +240,23 @@ contains
       integer :: icurrent, icurrentbin, ioldest
       _DECLARE_LOCATION_
 
-      if (.not. present(time)) call self%fatal_error('interior_temporal_mean_update', 'host did not provide time information.')
+      if (.not. present(time)) then
+         call self%fatal_error('interior_temporal_mean_update', 'host did not provide time information.')
+         return
+      end if
 
       value => catalog%interior(self%source%icatalog)%p
-      if (.not. associated(value)) call self%fatal_error('interior_temporal_mean_update', 'source pointer not associated.')
+      if (.not. associated(value)) then
+         call self%fatal_error('interior_temporal_mean_update', 'source pointer not associated.')
+         return
+      end if
 
       ! Note that all array processing below uses explicit loops in order to respect
       ! any limits on the active domain given by the _LOCATION_RANGE_ argument.
 
       dt_bin = self%window / self%n
 
-      if (self%start_time%p == -huge(self%start_time%p)) then
+      if (self%start_time%p == -huge(0.0_rk)) then
          self%start_time%p = time
          self%previous_time%p = time
       end if
@@ -374,17 +380,23 @@ contains
       integer :: icurrent, icurrentbin, ioldest
       _DECLARE_HORIZONTAL_LOCATION_
 
-      if (.not. present(time)) call self%fatal_error('horizontal_temporal_mean_update', 'host did not provide time information.')
+      if (.not. present(time)) then
+         call self%fatal_error('horizontal_temporal_mean_update', 'host did not provide time information.')
+         return
+      end if
 
       value => catalog%horizontal(self%source%icatalog)%p
-      if (.not. associated(value)) call self%fatal_error('horizontal_temporal_mean_update', 'source pointer not associated.')
+      if (.not. associated(value)) then
+         call self%fatal_error('horizontal_temporal_mean_update', 'source pointer not associated.')
+         return
+      end if
 
       ! Note that all array processing below uses explicit loops in order to respect
       ! any limits on the active domain given by the _LOCATION_RANGE_ argument.
 
       dt_bin = self%window / self%n
 
-      if (self%start_time%p == -huge(self%start_time%p)) then
+      if (self%start_time%p == -huge(0.0_rk)) then
          self%start_time%p = time
          self%previous_time%p = time
       end if
@@ -507,15 +519,21 @@ contains
       real(rke) :: w, bin_end_time
       _DECLARE_HORIZONTAL_LOCATION_
 
-      if (.not. present(time)) call self%fatal_error('horizontal_temporal_maximum_update', 'host did not provide time information.')
+      if (.not. present(time)) then
+         call self%fatal_error('horizontal_temporal_maximum_update', 'host did not provide time information.')
+         return
+      end if
 
       value => catalog%horizontal(self%source%icatalog)%p
-      if (.not. associated(value)) call self%fatal_error('horizontal_temporal_maximum_update', 'source pointer not associated.')
+      if (.not. associated(value)) then
+         call self%fatal_error('horizontal_temporal_maximum_update', 'source pointer not associated.')
+         return
+      end if
 
       ! Note that all array processing below uses explicit loops in order to respect
       ! any limits on the active domain given by the _LOCATION_RANGE_ argument.
 
-      if (self%start_time%p == -huge(self%start_time%p)) self%start_time%p = time
+      if (self%start_time%p == -huge(0.0_rk)) self%start_time%p = time
 
       icurrent = self%current%p
       icurrentbin = mod(icurrent - 1, self%n) + 1
