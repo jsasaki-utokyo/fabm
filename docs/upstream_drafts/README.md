@@ -76,4 +76,6 @@ reports how often it sub-stepped and clipped. Upstream it would have to be an op
   PR 4 is accepted.
 - `akvaplan/tracer` `c_initial`: redundant, the `initialization:` section of fabm.yaml already sets initial values.
 - `cmake_minimum_required(VERSION 3.22)` in `src/drivers/0d/CMakeLists.txt`: not needed.
-- tracked PDFs and the site build scripts: not FABM content.
+- tracked PDFs and the site build scripts: not FABM content. The 31 PDFs (printed FABM wiki pages and source
+  listings, all regenerable) were untracked in c7526cfc; `*.pdf` is ignored. A pull of c7526cfc on another machine
+  deletes them from that working tree; the GENKAI copies stay in `$WORK_DIR/Github/fabm/doc/` (untracked).
