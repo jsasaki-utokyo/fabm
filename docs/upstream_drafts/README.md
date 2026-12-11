@@ -25,12 +25,17 @@ size of the lag effect; with constant forcing they are unchanged.
 
 (Our fork's 0-D driver also refreshes the cache after each accepted adaptive sub-step; that belongs to PR 5.)
 
+Tested (job 7811858, gotm NPZD test case, `env_nns_annual.dat`, RK4, dt 1800 s, one year): the state variables
+change by at most 0.04-0.08 % of their range (mean 0.001-0.01 %), the production rates by at most 0.14 %; total
+nitrogen is conserved exactly as before; the environment is unchanged.
+
 ## PR 2 -- 0-D driver: integer division by zero for runs of fewer than 10 steps (`pr2.patch`)
 
 Title: `0d: progress divisor at least 1`
 
 `progress = (MaxN-MinN+1)/10` is zero when the run has fewer than 10 steps, and `mod(itime, progress)` then divides by
-zero. The patch uses `max(1, ...)`.
+zero. The patch uses `max(1, ...)`. Tested (job 7811858): upstream stops with `forrtl: severe (71): integer divide
+by zero` on a 4-step run of the NPZD test case; with the patch it runs.
 
 ## Issue 3 -- NaN state values pass `check_interior_state` (and bottom/surface)
 
@@ -56,7 +61,8 @@ project sets, before `add_subdirectory(<fabm> fabm)`:
     set(FABM_FORCED_HOST box)
     set(FABM_HOST_DIR "${PROJECT_SOURCE_DIR}")
 
-Tested: the box host built out of tree against patched upstream (job 7811858).
+Tested (job 7811858): the box host, built out of tree against patched upstream, passes all 143 checks of its test
+suite and its 16 outputs (incl. a 10-box ERSEM run) are bit-identical to the in-tree fork build.
 
 ## PR 5 (optional, later) -- 0-D driver: retry a step at dt/2 instead of clipping
 
