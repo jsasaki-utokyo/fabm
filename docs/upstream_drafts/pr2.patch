@@ -1,0 +1,11 @@
+--- a/src/drivers/0d/fabm0d.F90
++++ b/src/drivers/0d/fabm0d.F90
+@@ -685,7 +685,7 @@
+ !BOC
+    LEVEL1 'time_loop'
+ 
+-   progress = (MaxN-MinN+1)/10
++   progress = max(1, (MaxN-MinN+1)/10)
+    k = 0
+    do itime=MinN,MaxN
+       if(mod(itime,progress) == 0 .or. itime == MinN) then

@@ -1,0 +1,13 @@
+--- a/src/drivers/0d/fabm0d.F90
++++ b/src/drivers/0d/fabm0d.F90
+@@ -697,6 +697,10 @@
+       call update_environment(itime)
+       call update_light()
+ 
++      ! Refresh the cached derivative: the first stage of the ODE solver (get_rhs with first=.true.)
++      ! must see the inputs of this step, not those of the previous one.
++      call get_rhs(.false.,size(cc),cc,current_rhs)
++
+       ! Integrate one time step
+       call ode_solver(ode_method,size(cc),timestep,cc,get_rhs,get_ppdd)
+       call get_rhs(.false.,size(cc),cc,current_rhs)
