@@ -65,6 +65,10 @@ module box_shared
    ! (Pa); allocated only when the MUSE ero_file is given
    logical :: ero_active = .false.
    real(rk), allocatable :: tau_exc(:)   ! (nbox)
+   ! jsasaki 2026-12-12: spring_t57.md 18.11: optional per-box excess bed stress of the settled phytoplankton (Pa), the FABM
+   ! horizontal standard variable box_bed_stress_excess; allocated only when &box_run bed_excess_file is given
+   logical :: bed_excess_active = .false.
+   real(rk), allocatable, target :: tau_exc_fluff(:)   ! (nbox)
    !<--- jsasaki 2026-11-28
 
    ! --- driver volume and derived geometry (slot order) ------------------------------------------------------------

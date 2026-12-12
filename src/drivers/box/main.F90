@@ -65,6 +65,7 @@ program fabm_box
 
    call open_operator(operator_file, exchange_file)
    if (len_trim(shear_file) > 0) call open_shear(shear_file)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
+   if (len_trim(bed_excess_file) > 0) call open_bed_excess(bed_excess_file)   ! jsasaki 2026-12-12: spring_t57.md 18.11
    write (line, '(a,i0,a,i0,a,i0,a,i0,a,i0,a)') 'operator: ', nbox, ' boxes, ', nlayer, ' layer slots, ', nlink, &
       ' links (', nobc, ' open boundary), ', nriver, ' rivers'
    call logmsg(trim(line))

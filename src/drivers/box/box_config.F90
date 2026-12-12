@@ -37,6 +37,11 @@ module box_config
    ! and dissipation (rec, box, layer), the operator's record clock); '' = off. A model that requests them without the file (or,
    ! for box_shear_rate, without a &box_env constant) stops the run.
    character(len=pathlen) :: shear_file = ''
+   ! jsasaki 2026-12-12: TB-FVCOM box-ersem docs/spring_t57.md 18.11: optional per-box excess bed stress of the settled live
+   ! phytoplankton (NetCDF tau_exc_fluff (rec, box), Pa, the operator's record clock and box names), linked as the horizontal
+   ! standard variable box_bed_stress_excess (ERSEM phyto_bed, isw_res = 2); '' = off. A model that requests the variable
+   ! without the file, or the file without such a model, stops the run.
+   character(len=pathlen) :: bed_excess_file = ''
    ! jsasaki 2026-11-28: aggregation_sinking.md 5.2: accepted-stage ledger (all default empty = off, nothing is booked).
    ! ledger_names: interior diagnostics (volume-weighted rate x accepted stage length -> amount per box area); ledger_hz_names:
    ! bottom (horizontal) diagnostics (rate x stage length); ledger_face_states: interior states whose inventory change below
@@ -91,7 +96,8 @@ contains
                          adaptive_dt, min_dt_fraction, repair_state, closure, vertical_closure, exchange_file, bc_file, &
                          init_file, transport, sinking, benthic_model, benthic_interval, check_volume, &
                          benthic_config, &   ! jsasaki 2026-11-22: muse-ersem-box
-                         shear_file, ledger_names, ledger_names_opt, ledger_hz_names, ledger_hz_names_opt, &
+                         shear_file, bed_excess_file, &   ! jsasaki 2026-12-12: spring_t57.md 18.11
+                         ledger_names, ledger_names_opt, ledger_hz_names, ledger_hz_names_opt, &
                          ledger_face_states, ledger_face_states_opt, ledger_face_layer, ledger_harvest   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
       namelist /box_bc/ obc_default, river_default, obc_names, obc_values, river_names, river_values
       namelist /box_env/ env_names, env_values

@@ -18,7 +18,8 @@ module box_fabm
 
    use fabm
    use fabm_types, only: output_none, type_model_list_node, type_global_standard_variable, &   ! jsasaki 2026-11-23: + box_step_length
-                         type_interior_standard_variable   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2: shear variables
+                         type_interior_standard_variable, &   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2: shear variables
+                         type_horizontal_standard_variable    ! jsasaki 2026-12-12: spring_t57.md 18.11: box_bed_stress_excess
    use box_shared
    use box_config, only: gate_trace, ledger_names, ledger_names_opt, ledger_hz_names, ledger_hz_names_opt, &   ! jsasaki 2026-11-23: sulfur_unification.md G3
                          ledger_face_states, ledger_face_states_opt, ledger_face_layer   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
@@ -245,6 +246,17 @@ contains
          call model%link_interior_data(type_interior_standard_variable(name='box_shear_dissipation', units='m2 s-3'), shear_eps)
          call logmsg('  shear moments linked from the shear file (piecewise constant per operator record)')
       end if
+      !---> jsasaki 2026-12-12: spring_t57.md 18.11: the excess bed stress of the settled phytoplankton (ERSEM phyto_bed)
+      hid = model%get_horizontal_variable_id(type_horizontal_standard_variable(name='box_bed_stress_excess', units='Pa'))
+      if (associated(hid%variable) .and. .not. bed_excess_active) call fatal('init_fabm', 'a model asks for '// &
+         'box_bed_stress_excess but no bed_excess_file is given')
+      if (bed_excess_active .and. .not. associated(hid%variable)) call fatal('init_fabm', 'bed_excess_file is given but '// &
+         'no model asks for box_bed_stress_excess')
+      if (bed_excess_active) then
+         call model%link_horizontal_data(type_horizontal_standard_variable(name='box_bed_stress_excess', units='Pa'), tau_exc_fluff)
+         call logmsg('  box_bed_stress_excess linked from the bed excess file (piecewise constant per operator record)')
+      end if
+      !<--- jsasaki 2026-12-12
       call init_ledger()
       !<--- jsasaki 2026-11-28
 

@@ -20,6 +20,9 @@ module box_operator
    ! jsasaki 2026-12-12: TB-FVCOM box-ersem spring_t57.md 18.10: optional excess-stress file of the MUSE resuspension
    integer :: ncid_e = -1, id_exc = -1
    public open_ero
+   ! jsasaki 2026-12-12: spring_t57.md 18.11: optional bed excess file of the settled phytoplankton (ERSEM phyto_bed)
+   integer :: ncid_f = -1, id_fex = -1
+   public open_bed_excess
    integer :: id_vol, id_qab, id_qba, id_wup, id_wdn, id_kc, id_qriv, id_qpe, id_temp, id_salt, id_rho
    integer :: id_swrad, id_wind, id_taub, id_tair, id_pair, id_hx = -1
    ! jsasaki 2026-11-22: review r1 #8: optional q_wctol, q_handover (boxtool 0.2); -1 when absent
@@ -314,37 +317,7 @@ contains
    ! record already held (open_ero runs after the first load_record) is read at once.
    subroutine open_ero(path)
       character(len=*), intent(in) :: path
-      real(rk), allocatable :: te(:), to(:)
-      character(len=256) :: ue, uo
-      character(len=:), allocatable :: nm_e(:), nm_o(:)
-      integer :: strdim_e, strdim_o, iv_e, iv_o, dimids(2), b
-
-      call check(nf90_open(path, nf90_nowrite, ncid_e), 'open '//trim(path))
-      if (dimlen(ncid_e, 'rec') /= nrec .or. dimlen(ncid_e, 'box') /= nbox) &
-         call fatal('open_ero', 'excess-stress file: rec and box must equal the operator''s')
-      if (dimlen(ncid_e, 'time') /= nrec + 1) call fatal('open_ero', 'excess-stress file: time must have rec+1 values')
-      allocate(te(nrec + 1), to(nrec + 1))
-      call check(nf90_get_var(ncid_e, varid(ncid_e, 'time'), te), 'ero time')
-      call check(nf90_get_var(ncid, varid(ncid, 'time'), to), 'operator time')
-      if (any(te /= to)) call fatal('open_ero', 'excess-stress file: the record boundaries differ from the operator''s clock')
-      ue = ''; uo = ''
-      call check(nf90_get_att(ncid_e, varid(ncid_e, 'time'), 'units', ue), 'ero time units')
-      call check(nf90_get_att(ncid, varid(ncid, 'time'), 'units', uo), 'operator time units')
-      if (trim(ue) /= trim(uo)) call fatal('open_ero', 'excess-stress file: time units differ from the operator''s')
-      iv_e = varid(ncid_e, 'box_name')
-      iv_o = varid(ncid, 'box_name')
-      call check(nf90_inquire_variable(ncid_e, iv_e, dimids=dimids), 'ero box_name')
-      call check(nf90_inquire_dimension(ncid_e, dimids(1), len=strdim_e), 'ero box_name')
-      call check(nf90_inquire_variable(ncid, iv_o, dimids=dimids), 'operator box_name')
-      call check(nf90_inquire_dimension(ncid, dimids(1), len=strdim_o), 'operator box_name')
-      allocate(character(len=strdim_e) :: nm_e(nbox))
-      allocate(character(len=strdim_o) :: nm_o(nbox))
-      call check(nf90_get_var(ncid_e, iv_e, nm_e), 'ero box_name')
-      call check(nf90_get_var(ncid, iv_o, nm_o), 'operator box_name')
-      do b = 1, nbox
-         if (trim(adjustl(nm_e(b)(1:name_len(nm_e(b))))) /= trim(adjustl(nm_o(b)(1:name_len(nm_o(b)))))) &
-            call fatal('open_ero', 'excess-stress file: box names or order differ from the operator''s')
-      end do
+      call open_box_sidecar(path, 'excess-stress file', ncid_e)
       id_exc = varid(ncid_e, 'tau_exc')
       allocate(tau_exc(nbox))
       tau_exc = 0.0_rk
@@ -359,6 +332,65 @@ contains
       if (.not. all(tau_exc >= 0.0_rk .and. tau_exc <= huge(1.0_rk))) &
          call fatal('load_ero', 'tau_exc must be finite and >= 0')
    end subroutine load_ero
+
+   ! jsasaki 2026-12-12: spring_t57.md 18.11: the per-box excess bed stress of the settled live phytoplankton (ERSEM
+   ! phyto_bed, isw_res = 2), &box_run bed_excess_file: tau_exc_fluff (rec, box) in Pa, linked as the FABM horizontal
+   ! standard variable box_bed_stress_excess; read per record in load_record, like the MUSE ero_file
+   subroutine open_bed_excess(path)
+      character(len=*), intent(in) :: path
+      call open_box_sidecar(path, 'bed excess file', ncid_f)
+      id_fex = varid(ncid_f, 'tau_exc_fluff')
+      allocate(tau_exc_fluff(nbox))
+      tau_exc_fluff = 0.0_rk
+      bed_excess_active = .true.
+      if (current_rec > 0) call load_bed_excess(current_rec)
+      call logmsg('bed excess stress of the settled phytoplankton from '//trim(path))
+   end subroutine open_bed_excess
+
+   subroutine load_bed_excess(r)
+      integer, intent(in) :: r
+      call check(nf90_get_var(ncid_f, id_fex, tau_exc_fluff, start=(/1, r/), count=(/nbox, 1/)), 'tau_exc_fluff')
+      if (.not. all(tau_exc_fluff >= 0.0_rk .and. tau_exc_fluff <= huge(1.0_rk))) &
+         call fatal('load_bed_excess', 'tau_exc_fluff must be finite and >= 0')
+   end subroutine load_bed_excess
+
+   ! a per-box sidecar on the operator's record clock: rec and box as the operator, time with rec+1 boundaries bit equal
+   ! to the operator's in the same units, box_name compulsory and equal in order
+   subroutine open_box_sidecar(path, what, id)
+      character(len=*), intent(in)  :: path, what
+      integer,          intent(out) :: id
+      real(rk), allocatable :: te(:), to(:)
+      character(len=256) :: ue, uo
+      character(len=:), allocatable :: nm_e(:), nm_o(:)
+      integer :: strdim_e, strdim_o, iv_e, iv_o, dimids(2), b
+
+      call check(nf90_open(path, nf90_nowrite, id), 'open '//trim(path))
+      if (dimlen(id, 'rec') /= nrec .or. dimlen(id, 'box') /= nbox) &
+         call fatal('open_box_sidecar', what//': rec and box must equal the operator''s')
+      if (dimlen(id, 'time') /= nrec + 1) call fatal('open_box_sidecar', what//': time must have rec+1 values')
+      allocate(te(nrec + 1), to(nrec + 1))
+      call check(nf90_get_var(id, varid(id, 'time'), te), what//' time')
+      call check(nf90_get_var(ncid, varid(ncid, 'time'), to), 'operator time')
+      if (any(te /= to)) call fatal('open_box_sidecar', what//': the record boundaries differ from the operator''s clock')
+      ue = ''; uo = ''
+      call check(nf90_get_att(id, varid(id, 'time'), 'units', ue), what//' time units')
+      call check(nf90_get_att(ncid, varid(ncid, 'time'), 'units', uo), 'operator time units')
+      if (trim(ue) /= trim(uo)) call fatal('open_box_sidecar', what//': time units differ from the operator''s')
+      iv_e = varid(id, 'box_name')
+      iv_o = varid(ncid, 'box_name')
+      call check(nf90_inquire_variable(id, iv_e, dimids=dimids), what//' box_name')
+      call check(nf90_inquire_dimension(id, dimids(1), len=strdim_e), what//' box_name')
+      call check(nf90_inquire_variable(ncid, iv_o, dimids=dimids), 'operator box_name')
+      call check(nf90_inquire_dimension(ncid, dimids(1), len=strdim_o), 'operator box_name')
+      allocate(character(len=strdim_e) :: nm_e(nbox))
+      allocate(character(len=strdim_o) :: nm_o(nbox))
+      call check(nf90_get_var(id, iv_e, nm_e), what//' box_name')
+      call check(nf90_get_var(ncid, iv_o, nm_o), 'operator box_name')
+      do b = 1, nbox
+         if (trim(adjustl(nm_e(b)(1:name_len(nm_e(b))))) /= trim(adjustl(nm_o(b)(1:name_len(nm_o(b)))))) &
+            call fatal('open_box_sidecar', what//': box names or order differ from the operator''s')
+      end do
+   end subroutine open_box_sidecar
    !<--- jsasaki 2026-12-12
 
    subroutine read_initial_volume(t)
@@ -484,6 +516,7 @@ contains
       end if
       if (shear_active) call load_shear(r)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
       if (ero_active) call load_ero(r)       ! jsasaki 2026-12-12: spring_t57.md 18.10
+      if (bed_excess_active) call load_bed_excess(r)   ! jsasaki 2026-12-12: spring_t57.md 18.11
       current_rec = r
    end subroutine load_record
 
