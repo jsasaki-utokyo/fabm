@@ -15,6 +15,7 @@ module box_muse
    use box_muse_recon, only: recon_scale, recon_terms   ! jsasaki 2026-11-22: near-anoxia: floored reconciliation scale
    use box_output, only: bud, it_bed, noclobber   ! jsasaki 2026-11-22: review r3 #3 (bed budget term), #1 (no-clobber)
    use box_config, only: ledger_harvest   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
+   use box_operator, only: open_ero       ! jsasaki 2026-12-12: spring_t57.md 18.10
 
    implicit none
 
@@ -225,6 +226,7 @@ contains
 
       call read_muse_cfg(path, ok, msg)
       if (.not. ok) call fatal('box_muse', trim(msg))
+      if (len_trim(ero_file) > 0) call open_ero(trim(ero_file))   ! jsasaki 2026-12-12: spring_t57.md 18.10
       if (nproc /= nbox + 1) then
          write (msg, '(a,i0,a,i0)') 'benthic_model = muse needs nbox + 1 = ', nbox + 1, ' MPI ranks; running: ', nproc
          call fatal('box_muse', trim(msg))
@@ -818,7 +820,12 @@ contains
       if (nres == 0) return
       r = rho(kb(b), b)
       if (r < 500.0_rk) r = 1000.0_rk + r     ! sigma-type density anomaly (as main.F90)
-      erosion_rate = er_m*max(0.0_rk, taub(b)/r - er_vcr**2)/(1000.0_rk*(1.0_rk - er_porosity)*2650.0_rk)*86400.0_rk
+      if (ero_active) then
+         ! jsasaki 2026-12-12: spring_t57.md 18.10: the node-averaged excess of the combined stress, threshold applied offline
+         erosion_rate = er_m*tau_exc(b)/r/(1000.0_rk*(1.0_rk - er_porosity)*2650.0_rk)*86400.0_rk
+      else
+         erosion_rate = er_m*max(0.0_rk, taub(b)/r - er_vcr**2)/(1000.0_rk*(1.0_rk - er_porosity)*2650.0_rk)*86400.0_rk
+      end if
    end function
 
    real(rk) function bed_par(b)

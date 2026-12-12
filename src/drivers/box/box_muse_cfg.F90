@@ -61,6 +61,12 @@ module box_muse_cfg
    character(len=64) :: res_water(maxm) = ''
    real(mrk) :: res_scale(maxm) = 1.0_mrk
    real(mrk) :: er_m = 100.0_mrk, er_vcr = 0.02_mrk, er_porosity = 0.75_mrk, er_max_rel = 4.0_mrk
+   !---> jsasaki 2026-12-12: TB-FVCOM box-ersem docs/spring_t57.md 18.10: optional per-box excess bed stress (NetCDF
+   ! tau_exc (rec, box), Pa, on the operator's record clock: the area mean over the box's nodes of max(tau_max - tau_ce,
+   ! 0) of the combined wave-current stress, made offline). When given, the erosion rate uses tau_exc/rho in place of
+   ! max(0, taub/rho - er_vcr^2); '' (default) = the law above, unchanged
+   character(len=1024) :: ero_file = ''
+   !<--- jsasaki 2026-12-12
    ! jsasaki 2026-11-23: TB-FVCOM box-ersem/docs/sulfur_unification.md section 5: the host interior state that receives the
    ! bed's per-step sulfate interface increment acc(iSO4) (mmol S m-2 / cell height), e.g. 'pel_sulfur_SO4a'; '' = legacy
    character(len=64) :: book_so4 = ''
@@ -86,6 +92,7 @@ module box_muse_cfg
                        state_in, state_out, out_dir, reset_so4, &
                        remove_n2, fe_ox, check_tol, res_species, res_water, res_scale, er_m, er_vcr, er_porosity, &
                        er_max_rel, &
+                       ero_file, &   ! jsasaki 2026-12-12: spring_t57.md 18.10
                        book_so4, &   ! jsasaki 2026-11-23: sulfur_unification.md section 5
                        rec_forcing, bed_box_dir, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.1
                        bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
@@ -124,6 +131,10 @@ contains
       nres = count(res_species /= '')
       if (any(res_species(1:nres) == '') .or. count(res_water /= '') /= nres) then
          msg = 'box_muse: res_species and res_water must be equally long, without gaps'
+         return
+      end if
+      if (len_trim(ero_file) > 0 .and. nres == 0) then   ! jsasaki 2026-12-12: spring_t57.md 18.10
+         msg = 'box_muse: ero_file needs res_species (nothing would be resuspended)'
          return
       end if
       if (any(map_species(1:nmap) == '') .or. count(map_water /= '') /= nmap) then

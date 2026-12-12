@@ -61,6 +61,10 @@ module box_shared
    ! bed); allocated only when a shear_file is given
    logical :: shear_active = .false.
    real(rk), allocatable, target :: shear_sqrt(:,:), shear_eps(:,:)   ! (nlayer, nbox): <sqrt(eps)> m s-3/2, <eps> m2 s-3
+   ! jsasaki 2026-12-12: TB-FVCOM box-ersem spring_t57.md 18.10: optional per-box excess bed stress of the current record
+   ! (Pa); allocated only when the MUSE ero_file is given
+   logical :: ero_active = .false.
+   real(rk), allocatable :: tau_exc(:)   ! (nbox)
    !<--- jsasaki 2026-11-28
 
    ! --- driver volume and derived geometry (slot order) ------------------------------------------------------------
