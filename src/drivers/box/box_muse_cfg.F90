@@ -98,6 +98,7 @@ module box_muse_cfg
                        bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
                        bed_hold_dir   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b)
 
+   private :: box_muse   ! Avoid exporting the namelist into the module of the same name.
    integer :: nmap = 0, ndep = 0, ncqm = 0, nres = 0
 
    ! per-box initial values sent to a bed rank (ERSEM -> MUSE &om_init_ersem / &benthos), in this order
@@ -145,6 +146,9 @@ contains
          msg = 'box_muse: gaps in dep_pool or cq_name'
          return
       end if
+#ifdef MUSE_DOM_CNP
+      if (.not. valid_dom_maps(msg)) return
+#endif
       do m = 1, nmap
          if (.not. (map_scale(m) > 0.0_mrk)) then
             msg = 'box_muse: map_scale must be > 0'
@@ -169,6 +173,61 @@ contains
       ok = .true.
       msg = ''
    end subroutine
+
+#ifdef MUSE_DOM_CNP
+   logical function valid_dom_maps(msg) result(valid)
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+      use sed_network_x, only: name_x, solid_x
+      character(len=*), intent(out) :: msg
+      character(len=5), parameter :: bed(9) = [character(len=5) :: &
+         'DOC', 'DON', 'DOP', 'DOCSL', 'DONSL', 'DOPSL', 'DOCR', 'DONR', 'DOPR']
+      character(len=4), parameter :: water(9) = ['R1_c','R1_n','R1_p','R2_c','R2_n','R2_p','R3_c','R3_n','R3_p']
+      character(len=64) :: dest(maxm)
+      logical :: mapped(9)
+      real(mrk) :: scale
+      integer :: m, j
+
+      valid = .false.
+      mapped = .false.
+      dest = merge(map_delta, map_water, map_delta /= '')
+      do m = 1, nmap
+         if (.not. any(name_x == map_species(m) .and. .not. solid_x)) then
+            msg = 'box_muse: unknown or solid mapped species '//trim(map_species(m))
+            return
+         end if
+         if (map_water(m) == '' .or. .not. ieee_is_finite(map_scale(m))) then
+            msg = 'box_muse: missing water variable or non-finite scale for '//trim(map_species(m))
+            return
+         end if
+         if (any(map_species(:m-1) == map_species(m))) then
+            msg = 'box_muse: duplicate map_species '//trim(map_species(m))
+            return
+         end if
+         if (any(map_water(:m-1) == map_water(m)) .or. any(dest(:m-1) == dest(m))) then
+            msg = 'box_muse: duplicate water map or increment destination for '//trim(map_water(m))
+            return
+         end if
+         do j = 1, size(bed)
+            if (map_species(m) /= bed(j) .and. map_water(m) /= water(j) .and. dest(m) /= water(j)) cycle
+            if (map_species(m) /= bed(j) .or. map_water(m) /= water(j) .or. map_delta(m) /= '') then
+               msg = 'box_muse: expected '//trim(bed(j))//' mapped directly to '//water(j)
+               return
+            end if
+            scale = merge(1._mrk/12.011_mrk, 1._mrk, mod(j-1,3) == 0)
+            if (abs(map_scale(m)-scale) > 1.e-12_mrk) then
+               msg = 'box_muse: invalid scale for '//trim(bed(j))//' (C requires 1/12.011, N and P require 1)'
+               return
+            end if
+            mapped(j) = .true.
+         end do
+      end do
+      if (.not. all(mapped([1,2,3,4,7])) .or. (count(mapped) /= 5 .and. count(mapped) /= 9)) then
+         msg = 'box_muse: MUSE_DOM_CNP needs R1 CNP and both R2 and R3 mapped as full CNP triplets or both C-only'
+         return
+      end if
+      valid = .true.
+   end function
+#endif
 
    ! message lengths (reals)
    integer function len_init()

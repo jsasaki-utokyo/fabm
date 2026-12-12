@@ -97,6 +97,7 @@ endif()
 # compiled from MUSE_SOURCE_DIR (default: the muse main checkout, src/) with the s51c6 build definitions; MUSE's module
 # benthos_shared_laws (a superset of ERSEM's module of that name) is renamed in build-tree copies of the sources.
 option(FABM_BOX_MUSE "MUSE bed columns on MPI ranks (benthic_model = 'muse')" OFF)
+option(MUSE_DOM_CNP "Append semi-labile and refractory pore-water CNP to MUSE" OFF)
 if(FABM_BOX_MUSE)
   # jsasaki 2026-12-04: source unification: default to the muse main checkout's src (the rev51 snapshot was the old default)
   set(MUSE_SOURCE_DIR "$ENV{WORK_DIR}/Github/muse/src" CACHE PATH "MUSE engine sources")
@@ -143,6 +144,14 @@ if(FABM_BOX_MUSE)
   target_include_directories(box_muse_replay PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/modules_muse")
   set_property(TARGET box_muse_replay PROPERTY Fortran_MODULE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/modules_replay)
   target_link_libraries(box_muse_replay PRIVATE box_muse_engine fabm MPI::MPI_Fortran)
+  if(MUSE_DOM_CNP)
+    # PUBLIC propagates the network ABI to both clients, including their shared server and namelist.
+    target_compile_definitions(box_muse_engine PUBLIC MUSE_DOM_CNP)
+  endif()
+  if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(box_muse_engine PRIVATE -ffree-line-length-none)
+    target_compile_options(box_muse_replay PRIVATE -ffree-line-length-none)
+  endif()
 endif()
 
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)

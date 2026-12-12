@@ -18,7 +18,7 @@ module box_muse_server
                            rec_forcing, bed_box_dir, tag_save, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
                            bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
                            bed_hold_dir   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b)
-   use muse_engine
+   use muse_engine, engine_hold_acc => hold_acc
 
    implicit none
 
@@ -26,6 +26,10 @@ module box_muse_server
    public muse_server_run
 
    integer :: ksp(maxm) = 0, kdep(maxt, maxm) = 0, kres(maxm) = 0
+#ifdef MUSE_DOM_CNP
+   logical :: carbon_only
+   integer, parameter :: slr_np(4) = [iDONSL, iDOPSL, iDONR, iDOPR]
+#endif
    real(rk) :: ores(maxm) = 0._rk, res_tot(maxm) = 0._rk
    integer :: ucpl_g = -1   ! jsasaki 2026-11-22: review r1 #9: the coupling ledger unit
    real(rk) :: rec_d = 0._rk   ! jsasaki 2026-11-22: review r2 #7: start of the forcing record of the last bed step (d)
@@ -200,6 +204,12 @@ contains
       do m = 1, nmap
          w(ksp(m)) = v(5 + m)
       end do
+#ifdef MUSE_DOM_CNP
+      ! valid_dom_maps guarantees either all four nutrient maps or none.
+      ! Host water supersedes the checkpoint water, including these temporary slots.
+      carbon_only = .not. any(ksp(:nmap) == iDONSL)
+      if (carbon_only) w(slr_np) = 0._rk
+#endif
       ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the given POC profiles, applied before the budget baseline
       if (len_trim(bed_hold_dir) > 0) then
          call hold_load(ibox)
@@ -313,6 +323,15 @@ contains
                c(1, kres(m)) = c(1, kres(m)) - ores(m) / dz(1)
             end do
             call advance(t0d, dtd, .false.)
+#ifdef MUSE_DOM_CNP
+            ! In carbon-only mode each temporary slot started empty. Transfer its
+            ! entire net export to R1 at the same height, before snapshots or replies.
+            if (carbon_only) then
+               w(iDON) = w(iDON) + w(iDONSL) + w(iDONR)
+               w(iDOP) = w(iDOP) + w(iDOPSL) + w(iDOPR)
+               w(slr_np) = 0._rk
+            end if
+#endif
             if (remove_n2) then
                n2_out = n2_out + w(iN2) * hw; w(iN2) = 0._rk
             end if
@@ -338,7 +357,11 @@ contains
             !<--- jsasaki 2026-11-23
             inv = inventories()
             r(1:nmap) = w(ksp(1:nmap))
+#ifdef MUSE_DOM_CNP
+            r(nmap + 1:2*nmap) = mapped_exchange(ksp(1:nmap))
+#else
             r(nmap + 1:2*nmap) = acc(ksp(1:nmap)) + acc_plant(ksp(1:nmap))
+#endif
             r(2*nmap + 1:2*nmap + 7) = inv
             r(2*nmap + 8:2*nmap + 11) = [n2_out, so4_in, ca_in, fe_back]
             r(2*nmap + 12:2*nmap + 13) = [feox_o2, feox_ta]
@@ -447,8 +470,15 @@ contains
       if (ios /= 0) call die('box_muse server: cannot open the hold file '//trim(hf))
       read(uh, '(a)', iostat=ios) hl
       read(uh, *, iostat=ios) n1, n2
+#ifdef MUSE_DOM_CNP
+      ! The six held POC indices are common to both layouts. Read exactly the file width.
+      if (ios /= 0 .or. n1 /= nz .or. (n2 /= 50 .and. n2 /= nspec)) &
+         call die('box_muse server: hold file needs matching grid and 50 or 56 species')
+      allocate(dzh(nz), row(n2))
+#else
       if (ios /= 0 .or. n1 /= nz .or. n2 /= nspec) call die('box_muse server: hold file grid or species count differs')
       allocate(dzh(nz), row(nspec))
+#endif
       read(uh, *, iostat=ios) dzh
       if (ios /= 0) call die('box_muse server: hold file grid unreadable')
       if (maxval(abs(dzh - dz)) > 1e-12_rk * maxval(dz)) call die('box_muse server: hold file grid differs')
@@ -505,6 +535,22 @@ contains
       f_fe_out = f_fe
    end subroutine
 
+#ifdef MUSE_DOM_CNP
+   ! Match the concentration credit in both the host reconciliation and coupling.csv.
+   ! Keep the engine's own interface fluxes separate by species.
+   elemental real(rk) function mapped_exchange(k) result(amount)
+      integer, intent(in) :: k
+      amount = acc(k) + acc_plant(k)
+      if (.not. carbon_only) return
+      select case (k)
+      case (iDON)
+         amount = amount + acc(iDONSL) + acc_plant(iDONSL) + acc(iDONR) + acc_plant(iDONR)
+      case (iDOP)
+         amount = amount + acc(iDOPSL) + acc_plant(iDOPSL) + acc(iDOPR) + acc_plant(iDOPR)
+      end select
+   end function
+
+#endif
    ! jsasaki 2026-11-22: review r1 #9: new routine, the coupling ledger record
    subroutine write_coupling(td)
       real(rk), intent(in) :: td
@@ -518,7 +564,11 @@ contains
       ! every mapped species into the water (mmol m-2; O2 and TA without the Fe2-oxidation debits above)
       write(ucpl_g, '(",",f12.6)', advance='no') rec_d
       do m = 1, nmap
+#ifdef MUSE_DOM_CNP
+         write(ucpl_g, '(",",es16.8e3)', advance='no') mapped_exchange(ksp(m))
+#else
          write(ucpl_g, '(",",es16.8e3)', advance='no') acc(ksp(m)) + acc_plant(ksp(m))
+#endif
       end do
       write(ucpl_g, '(a)') ''
    end subroutine
