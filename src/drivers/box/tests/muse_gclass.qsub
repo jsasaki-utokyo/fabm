@@ -1,0 +1,173 @@
+#!/bin/bash
+#PBS -q OCT-S
+#PBS --group=G16445
+#PBS -l cpunum_job=22
+#PBS -l memsz_job=40GB
+#PBS -l elapstim_req=06:00:00
+#PBS -N box_gclass
+#PBS -j o
+#PBS -r n
+# jsasaki 2026-12-14: OCTOPUS, following box-ersem/jobs/build_box_main.sh and octopus/box_muse_run.qsub.
+set -euo pipefail
+case $(hostname -s) in oct-cpu*) ;; *) echo "Compute nodes only"; exit 1 ;; esac
+gh="${WORK_DIR:?}/Github"
+app="$gh/TB-FVCOM/box-ersem"
+box="$gh/fabm/src/drivers/box"
+ref="$app/scratch/t52/t58m1g/2019"
+seed="$app/scratch/t52/t58m1c/2019"
+base="$app/scratch/fabm_build/t64d"
+gate_python() {
+    env -u LD_LIBRARY_PATH "$WORK_DIR/miniforge3/envs/xfvcom/bin/python" "$@"
+}
+source "$gh/TB-FVCOM/site/site_env.sh"
+site_fvcom_env
+export NETCDF_F=$(nf-config --prefix)
+export NETCDF_FORTRAN_INC=$(nf-config --includedir) NETCDF_FORTRAN_LIB="$NETCDF_F/lib"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+root=$(mktemp -d "$app/scratch/gclass.${PBS_JOBID:?}.XXXXXXXX")
+echo "Gate directory $root"
+cd "$root"
+exec 8<"$base.lock"
+flock -sn 8
+echo "b73459ffcd524e945f9190f5eef95c32  $base/fabm_box" | md5sum -c
+for repo in fabm ersem gotm/code muse; do echo "$repo $(git -C "$gh/$repo" rev-parse HEAD)"; done
+git -C "$gh/fabm" diff HEAD -- src/drivers/box > box.patch
+mpiifx --version
+
+# jsasaki 2026-12-14: build the uncommitted driver in fresh directories, leaving the production builds intact.
+configure_box() {
+    cmake -S "$box" -B "$1" -DCMAKE_Fortran_COMPILER=mpiifx -DCMAKE_BUILD_TYPE=Release \
+        '-DFABM_INSTITUTES=ersem;bb' -DFABM_ERSEM_BASE="$gh/ersem" -DGOTM_BASE="$gh/gotm/code" \
+        -DFABM_BOX_MUSE="$2" -DMUSE_SOURCE_DIR="$gh/muse/src" -DMUSE_GCLASS="$3" -DMUSE_DOM_CNP="$4" \
+        -DCMAKE_Fortran_FLAGS= > "$1.cmake.log" 2>&1
+}
+if configure_box invalid OFF ON OFF; then exit 1; fi
+grep -F 'MUSE_GCLASS requires FABM_BOX_MUSE=ON' invalid.cmake.log
+for build in off on both; do
+    case $build in
+        off) configure_box off ON OFF OFF ;;
+        on) configure_box on ON ON OFF ;;
+        both) configure_box both ON ON ON ;;
+    esac
+    make -C "$build" -j8 > "$build.make.log" 2>&1 || { tail -50 "$build.make.log"; exit 1; }
+    md5sum "$build"/{fabm_box,box_muse_replay}
+    for target in box_muse_engine fabm_box box_muse_replay; do
+        flags="$build/CMakeFiles/$target.dir/flags.make"
+        if [[ $build != off ]]; then grep -w -- '-DMUSE_GCLASS' "$flags"; fi
+        if [[ $build == both ]]; then grep -w -- '-DMUSE_DOM_CNP' "$flags"; fi
+    done
+done
+# jsasaki 2026-12-14: check all 16 Q_Gi receivers and the full DOM maps with ERSEM's serial test.
+(
+    cd both
+    mpiifx -I modules -I modules_muse "$gh/ersem/tests/pom_gclass/bed_reference.F90" \
+        CMakeFiles/fabm_box.dir/box_muse_cfg.F90.o libbox_muse_engine.a fabm/libfabm.a \
+        -L"$NETCDF_FORTRAN_LIB" -lnetcdff -o bed_reference
+    ./bed_reference "$gh/ersem/doc/pom_gclass.nml" > bed_rates.txt
+)
+status=0
+# jsasaki 2026-12-14: review r1 #1: ifx writes randomized ifx*.i90 temporary names into .strtab, so the raw files
+# differ; report the raw comparison, enforce identity of the stripped executables (all loadable content).
+for exe in fabm_box box_muse_replay; do
+    cmp -s "$base/$exe" "off/$exe" && echo "OFF $exe raw: identical" || echo "OFF $exe raw: differs (expected: symbol-table names)"
+    strip -o "off/$exe.ref_stripped" "$base/$exe"
+    strip -o "off/$exe.new_stripped" "off/$exe"
+    cmp "off/$exe.ref_stripped" "off/$exe.new_stripped" && echo "OFF $exe stripped: identical" || status=1
+done
+
+# jsasaki 2026-12-14: verify against the seed's own inputs. The reference uses a different water IC and BC.
+gate_python "$app/muse/checkpoint_manifest.py" verify "$seed/muse_state" \
+    "$app/scratch/t52/ops/kflux/2019/op_closure_kf.nc" "$seed/input/exch.nc" "$seed/input/init.nc" \
+    "$seed/input/bc.nc" '2019-12-31 03:00:00'
+for run in baseline candidate smoke; do
+    mkdir "$run"
+    cp "$ref"/{box.nml,fabm.yaml,muse.nml} STATEIN_VERIFIED "$run/"
+    ln -s "$ref/input" "$run/input"
+done
+# jsasaki 2026-12-14: use the fresh phytodetritus split in ersem/doc/pom_gclass.md for all three elements.
+sed -i "s/2019-05-31 00:00:00/2019-01-31 03:00:00/" smoke/box.nml
+sed -i -E "
+    /^ dep_species\(1,[123]\) =/d
+    /^&box_muse$/a\\
+ dep_species(1:4,1) = 'OMf','OMm','OMs','OMr'\\
+ dep_species(1:4,2) = 'ONf','ONm','ONs','ONr'\\
+ dep_species(1:4,3) = 'OPf','OPm','OPs','OPr'\\
+ dep_fraction(1:4,1:3) = 0.65,0.20,0.10,0.05, 0.65,0.20,0.10,0.05, 0.65,0.20,0.10,0.05
+    /^ res_scale +=/a\\
+ res_species(5:7) = 'OMm','ONm','OPm'\\
+ res_water(5:7) = 'R6_c','R6_n','R6_p'\\
+ res_scale(5:7) = 12.011,1,1
+" smoke/muse.nml
+grep -F 'res_species(5:7)' smoke/muse.nml
+
+# jsasaki 2026-12-14: a valid three-slot namelist must reach the OFF engine's named species error.
+mkdir reject
+sed "/^ dep_species(1,1) =/s/'OMf'/'OMm'/" "$ref/muse.nml" > reject/muse.nml
+echo "&replay muse_cfg='muse.nml', recording='$ref/muse_out/box_014/forcing.bin', mode='identity' /" > reject/replay.nml
+if (cd reject && mpiexec -n 2 "$root/off/box_muse_replay" replay.nml > replay.log 2>&1); then exit 1; fi
+grep -F 'unknown MUSE species OMm' reject/replay.log
+
+run_box() {
+    echo "Running $1 with $2"
+    (cd "$1" && mpiexec -n 21 "$2" box.nml > box.log 2>&1)
+    gate_python "$app/muse/accept_run.py" "$1/box.log"
+}
+run_box baseline "$base/fabm_box"
+run_box candidate "$root/off/fabm_box"
+gate_python "$app/analysis/gclass/identity_gate.py" baseline candidate --json identity.json || status=1
+cmp baseline/out.nc candidate/out.nc || status=1
+# jsasaki 2026-12-14: report the raw log comparison and require all non-timing text, including RHS counts.
+cmp baseline/box.log candidate/box.log || echo "Checking for timing-only differences"
+for run in baseline candidate; do
+    sed -E '/^wall clock:/d; /^cost per cell-step/d; /^FABM right-hand sides:/s/; cost per cell and evaluation:.*//' \
+        "$run/box.log" > "$run/timing-free.log"
+done
+diff -u baseline/timing-free.log candidate/timing-free.log || status=1
+
+run_box smoke "$root/on/fabm_box"
+mkdir replay
+sed 's/^ rec_forcing = .true./ rec_forcing = .false./' smoke/muse.nml > replay/muse.nml
+echo "&replay muse_cfg='muse.nml', recording='../smoke/muse_out/box_014/forcing.bin', mode='identity' /" > replay/replay.nml
+(cd replay && mpiexec -n 2 "$root/on/box_muse_replay" replay.nml > replay.log 2>&1)
+grep -F 'box_muse_replay: done' replay/replay.log
+for ext in state shadow; do cmp "smoke/muse_state/box_014.$ext" "replay/muse_state/box_014.$ext"; done
+diff -r -x forcing.bin smoke/muse_out/box_014 replay/muse_out/box_014
+gate_python "$box/tests/check_muse_gclass.py" smoke "$seed/muse_state"
+
+# jsasaki 2026-12-14: one step with the 50-field seed and 53-field G3/G4 hold in the 59-field build.
+mkdir hold
+sed "/^&box_muse$/a\\
+ bed_hold_dir = '../smoke/muse_state'\\
+ map_species(12:13) = 'DOCSL', 'DOCR'\\
+ map_water(12:13) = 'R2_c', 'R3_c'\\
+ map_scale(12:13) = 2*0.083257014403463503
+" replay/muse.nml > hold/muse.nml
+echo "&replay muse_cfg='muse.nml', recording='one.bin', mode='identity' /" > hold/replay.nml
+gate_python - <<'PY'
+import numpy as np
+# jsasaki 2026-12-14: append two zero dissolved concentrations to the init and first step maps.
+raw = np.fromfile("smoke/muse_out/box_014/forcing.bin")
+li, ls, nmap = map(int, raw[:3])
+init = np.insert(raw[7:7+li], 5+nmap, [0., 0.])
+step = np.insert(raw[7+li:8+li+ls], 1+6+nmap, [0., 0.])
+raw[:3] += 2
+np.r_[raw[:7], init, step, 4., 1., np.zeros(ls+1)].tofile("hold/one.bin")
+PY
+(cd hold && mpiexec -n 2 "$root/both/box_muse_replay" replay.nml > replay.log 2>&1)
+gate_python - <<'PY'
+import numpy as np
+def column(run, width):
+    with open(run + "/muse_state/box_014.state") as f:
+        next(f)
+        nz, n = map(int, next(f).split())
+        if n != width:
+            raise ValueError(f"{run}: expected {width} fields, got {n}")
+        return np.loadtxt(f, skiprows=1, max_rows=nz)
+source, result = column("smoke", 53), column("hold", 59)
+held = np.array([12, 13, 25, 26, 28, 29]) - 1
+np.testing.assert_array_equal(result[:, held], source[:, held])
+if not np.all((result[:, -3:].max(axis=0) > 0) & (result[:, -3:].max(axis=0) < source[:, -3:].max(axis=0))):
+    raise ValueError("G2 must grow from the seed independently of the held profiles")
+PY
+echo "G-class gates finished with status $status"
+exit "$status"

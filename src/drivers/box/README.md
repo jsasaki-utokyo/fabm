@@ -50,7 +50,7 @@ flows and the environment, recorded from an FVCOM run and aggregated by `boxtool
    MUSE's own groups). Every bed step harvests the receivers, lets MUSE solve bed + bottom water implicitly over the
    hook interval and writes the water back; per step the mapped water change is reconciled with MUSE's exchange
    ledger and every mapped conserved quantity (host + bed) is checked to stay constant; the log ends with the domain
-   budget including the bed. MUSE sources: `MUSE_SOURCE_DIR` (default the muse s51c6 snapshot), compiled read-only.
+   budget including the bed. MUSE sources come from `MUSE_SOURCE_DIR` (default `$WORK_DIR/Github/muse/src`).
 5. **Budgets** per box and for the domain for every FABM conserved quantity (interior × volume + bed and
    surface × area): cumulative river, OBC in/out, P−E, operator volume corrections, transport change, sinking
    change, FABM-step change, surface and bottom net sources (stage-weighted rates of accepted steps) and signed
@@ -75,6 +75,33 @@ Needs `$WORK_DIR` (sources under `$WORK_DIR/Github`) and GOTM's ODE template
 (`GOTM_BASE`, default `$WORK_DIR/Github/gotm/code`; no GOTM library is linked). NetCDF-Fortran is taken
 from `NETCDF_FORTRAN_INC`/`NETCDF_FORTRAN_LIB` or `nf-config`. The run-time library path of the build
 environment is recorded in the binary (rpath), because batch jobs need not inherit `LD_LIBRARY_PATH`.
+
+### MUSE particulate classes
+
+Use an MPI Fortran compiler and `-DFABM_BOX_MUSE=ON -DMUSE_GCLASS=ON` for both
+`fabm_box` and `box_muse_replay`. GCLASS defaults to OFF. Add `-DMUSE_DOM_CNP=ON`
+for the extended dissolved maps. G2 is solid and can appear in `dep_species` and
+`res_species` only. An OFF server reports `unknown MUSE species OMm` for a G2 target.
+
+For one-to-one class receivers use the explicit mappings in `ersem/doc/pom_gclass.nml`.
+For a legacy Q6 receiver the smoke test replaces its C, N and P targets with the
+fresh phytodetritus fractions from `ersem/doc/pom_gclass.md`. For carbon in slot 1,
+
+```fortran
+ dep_species(1:4,1) = 'OMf', 'OMm', 'OMs', 'OMr'
+ dep_fraction(1:4,1) = 0.65, 0.20, 0.10, 0.05
+```
+
+Apply the same fractions to ONf/ONm/ONs/ONr and OPf/OPm/OPs/OPr. Keep the
+existing unit conversions. A recording contains the harvest before splitting,
+so identity replay needs the same namelist and pool order. The engine migrates
+older checkpoints. A GCLASS hold file can have 50 or 53 fields, and with DOM_CNP
+also 56 or 59. Only G3 and G4 are held, allowing G2 to evolve.
+
+On OCTOPUS, submit `qsub src/drivers/box/tests/muse_gclass.qsub` from the FABM
+root. The job prints its fresh scratch directory. It compares the OFF build
+against the `t64d` binaries and a fresh 2019 `t58m1g` run, builds both ON variants,
+checks a 30-day C/N/P balance for all 20 columns and replays box 014.
 
 ## Run
 

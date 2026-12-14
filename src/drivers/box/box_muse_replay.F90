@@ -45,6 +45,8 @@ program box_muse_replay
    end if
 
    ! rank 0: the recording
+   ! jsasaki 2026-12-14: forcing.bin carries one amount per dep_pool, before splitting. Both replay
+   ! modes use the server's dep_species and fractions, so the header is independent of the bed width.
    call read_muse_cfg(trim(muse_cfg), ok, emsg)
    if (.not. ok) call stop_all('box_muse_replay: '//trim(emsg))
    li = len_init(); ls = len_step()

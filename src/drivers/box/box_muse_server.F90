@@ -33,7 +33,12 @@ module box_muse_server
    real(rk) :: ores(maxm) = 0._rk, res_tot(maxm) = 0._rk
    integer :: ucpl_g = -1   ! jsasaki 2026-11-22: review r1 #9: the coupling ledger unit
    real(rk) :: rec_d = 0._rk   ! jsasaki 2026-11-22: review r2 #7: start of the forcing record of the last bed step (d)
+#ifdef MUSE_GCLASS
+   ! jsasaki 2026-12-14: deposition uses engine state positions, independent of accepted47 diagnostic IDs.
+   real(rk) :: dep_base0(nspec) = 0._rk, inv0x(7) = 0._rk
+#else
    real(rk) :: dep_base0(64) = 0._rk, inv0x(7) = 0._rk
+#endif
    real(rk) :: n2_out = 0._rk, so4_in = 0._rk, ca_in = 0._rk, fe_back = 0._rk, feox_o2 = 0._rk, feox_ta = 0._rk
    real(rk) :: so4_acc_prev = 0._rk   ! jsasaki 2026-11-23: acc(iSO4) at the end of the previous bed step (book_so4)
    ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the held POC classes and their given profiles
@@ -455,8 +460,8 @@ contains
    ! constant inert-mineral supply im_flux (g m-2 d-1) and the reactive Fe(III) input f_fe (mmol Fe m-2 d-1); a key left
    ! out keeps the muse namelist value (f_fe: 0). Read on every launch, before validate() and setup().
    !---> jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): hold the given POC (new routines). hold_load reads the
-   ! profiles of OMs, OMr, ONs, ONr, OPs, OPr (bulk mmol m-3) from <bed_hold_dir>/box_NNN.state (a save_state file of
-   ! the same grid and species count); hold_apply sets the column to them and writes the change of each class
+   ! profiles of OMs, OMr, ONs, ONr, OPs, OPr (bulk mmol m-3) from <bed_hold_dir>/box_NNN.state.
+   ! jsasaki 2026-12-14: hold_apply sets these common fields and writes the change of each class
    ! (mmol m-2, new - old) to run.log. Only these six species are touched; every rate law is unchanged.
    subroutine hold_load(ibox)
       use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -465,12 +470,25 @@ contains
       character(len=1024) :: hl
       integer :: uh, n1, n2, i, k
       real(rk), allocatable :: dzh(:), row(:)
+#ifdef MUSE_GCLASS
+      ! jsasaki 2026-12-14: match load_state. The base ends at livSi. G2 stays free during the G3/G4 hold.
+      character(len=4096) :: record
+#ifdef MUSE_DOM_CNP
+      integer, parameter :: widths(*) = [livSi, livSi + (iOPm - iOMm + 1), iDOPR, nspec]
+#else
+      integer, parameter :: widths(*) = [livSi, nspec]
+#endif
+#endif
       write(hf, '(a,"/box_",i3.3,".state")') trim(bed_hold_dir), ibox
       open(newunit=uh, file=trim(hf), status='old', action='read', iostat=ios)
       if (ios /= 0) call die('box_muse server: cannot open the hold file '//trim(hf))
       read(uh, '(a)', iostat=ios) hl
       read(uh, *, iostat=ios) n1, n2
-#ifdef MUSE_DOM_CNP
+#ifdef MUSE_GCLASS
+      if (ios /= 0) call die('box_muse server: unreadable hold file counts')
+      if (n1 /= nz .or. .not. any(n2 == widths)) call die('box_muse server: incompatible G-class hold file layout')
+      allocate(dzh(nz), row(n2))
+#elif defined(MUSE_DOM_CNP)
       ! The six held POC indices are common to both layouts. Read exactly the file width.
       if (ios /= 0 .or. n1 /= nz .or. (n2 /= 50 .and. n2 /= nspec)) &
          call die('box_muse server: hold file needs matching grid and 50 or 56 species')
@@ -485,7 +503,14 @@ contains
       allocate(hold_c(nz, 6))
       hold_id = [iOMs, iOMr, iONs, iONr, iOPs, iOPr]
       do i = 1, nz
+#ifdef MUSE_GCLASS
+         ! jsasaki 2026-12-14: a short record must never borrow concentrations from the next layer.
+         call read_record(uh, record, ios)
+         if (ios /= 0 .or. ntokens(record) /= n2) call die('box_muse server: hold row differs from declared nspec')
+         read(record, *, iostat=ios) row
+#else
          read(uh, *, iostat=ios) row
+#endif
          if (ios /= 0) call die('box_muse server: hold file concentrations unreadable')
          do k = 1, 6
             hold_c(i, k) = row(hold_id(k))
@@ -606,6 +631,8 @@ contains
    end subroutine
 
    integer function species_index(name) result(kk)
+      ! jsasaki 2026-12-14: spec_name is the engine's name_x in state order for all three maps.
+      ! The same lookup rejects OMm/ONm/OPm as unknown species when MUSE_GCLASS is off.
       character(len=*), intent(in) :: name
       integer :: i
       kk = 0

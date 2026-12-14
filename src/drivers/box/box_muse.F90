@@ -380,7 +380,12 @@ contains
          call logmsg(trim(line))
       end do
       do m = 1, ndep
+#ifdef MUSE_GCLASS
+         ! jsasaki 2026-12-14: keep all four targets on the same internal record.
+         write (line, '(3a,es13.6,a,*(1x,a8,f6.3))') '  deposition ', trim(dep_pool(m)), ' x', dep_scale(m), ' ->', &
+#else
          write (line, '(3a,es13.6,a,3(1x,a8,f6.3))') '  deposition ', trim(dep_pool(m)), ' x', dep_scale(m), ' ->', &
+#endif
             (dep_species(j, m), dep_fraction(j, m), j = 1, maxt)
          call logmsg(trim(line))
       end do

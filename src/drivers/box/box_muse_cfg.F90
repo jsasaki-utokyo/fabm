@@ -8,7 +8,12 @@ module box_muse_cfg
    public
 
    integer, parameter :: mrk = selected_real_kind(15, 300)
+#ifdef MUSE_GCLASS
+   ! jsasaki 2026-12-14: a single harvested pool can feed all four particulate classes.
+   integer, parameter :: maxm = 32, maxt = 4, maxq = 8
+#else
    integer, parameter :: maxm = 32, maxt = 3, maxq = 8
+#endif
    integer, parameter :: tag_init = 1, tag_step = 2, tag_out = 3, tag_fin = 4, tag_reply = 5
    integer, parameter :: tag_save = 6   ! jsasaki 2026-11-23: bed_spinup.md 5.2: a non-terminating save of the bed
 
@@ -110,6 +115,9 @@ module box_muse_cfg
 contains
 
    subroutine read_muse_cfg(path, ok, msg)
+#ifdef MUSE_GCLASS
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+#endif
       character(len=*), intent(in)  :: path
       logical,          intent(out) :: ok
       character(len=*), intent(out) :: msg
@@ -156,6 +164,14 @@ contains
          end if
       end do
       do m = 1, ndep
+#ifdef MUSE_GCLASS
+         ! jsasaki 2026-12-14: a split must conserve one harvest without negative or unassigned shares.
+         if (any(.not. ieee_is_finite(dep_fraction(:, m))) .or. any(dep_fraction(:, m) < 0._mrk) .or. &
+             any(dep_species(:, m) == '' .and. dep_fraction(:, m) /= 0._mrk)) then
+            msg = 'box_muse: invalid deposition fractions or missing species for '//trim(dep_pool(m))
+            return
+         end if
+#endif
          if (abs(sum(dep_fraction(:, m), mask=dep_species(:, m) /= '') - 1.0_mrk) > 1.0e-12_mrk) then
             msg = 'box_muse: the deposition fractions of '//trim(dep_pool(m))//' must sum to 1'
             return
