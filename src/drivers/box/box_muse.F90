@@ -11,6 +11,12 @@ module box_muse
    use box_shared
    use box_fabm
    use box_muse_cfg
+#ifdef FABM_BOX_MUSE_FLUFF
+   use box_fluff_protocol
+   use box_config, only: t_stop
+   use ieee_arithmetic, only: ieee_is_finite
+   use sed_fluff, only: fluff_validate_water
+#endif
    use box_muse_server, only: muse_server_run
    use box_muse_recon, only: recon_scale, recon_terms   ! jsasaki 2026-11-22: near-anoxia: floored reconciliation scale
    use box_output, only: bud, it_bed, noclobber   ! jsasaki 2026-11-22: review r3 #3 (bed budget term), #1 (no-clobber)
@@ -25,6 +31,13 @@ module box_muse
           muse_preflight, &                       ! jsasaki 2026-11-22: review r2 #2
           muse_mass_bed                           ! jsasaki 2026-11-22: review r4 #6
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   public seal_checkpoint,select_fluff,initial_number,fluff_on,continuing,resume_geometry,water_checkpoint,save_columns, &
+      checkpoint_unit,rejected,abort_segment,fluff_save_steps,sequence
+   integer :: checkpoint_unit=0,omega_id=0,receipt_unit
+   logical :: rejected=.false.
+   real(rk), allocatable :: migration(:,:)
+#endif
    integer :: comm = MPI_COMM_WORLD, myrank = 0, nproc = 1
    integer :: iwx(maxm) = 0, idx(maxm) = 0, idl(maxm) = 0, jdep(maxm) = 0, idpar = 0, iq(maxq) = 0, edep(maxm) = 0
    logical :: is_diag(maxm) = .false.
@@ -47,9 +60,16 @@ module box_muse
    !<--- jsasaki 2026-11-23
    real(rk) :: res_sum(maxm) = 0.0_rk           ! resuspended, domain (mmol)
    character(len=512) :: line
+   ! Source-only fields reported by the legacy ledger and the opening receipt.
+   character(len=16), parameter :: untransferred(14) = [character(len=16) :: 'H1_c', 'H2_c', 'Y3_c', 'Q17_c', 'Q17_n', &
+      'Q17_p', 'G2_o', 'G3_c', 'K1_p', 'K3_n', 'K4_n', 'K_H2S_h', 'K_S0_e', 'ben_nit_G4n']
 
 contains
 
+#ifdef FABM_BOX_MUSE_FLUFF
+#include "box_fluff_host.inc"
+#include "box_fluff_checkpoint.inc"
+#endif
    subroutine muse_mpi_start(cfg)
       ! MPI start; ranks >= 1 serve their bed column and stop here
       character(len=*), intent(in) :: cfg
@@ -101,6 +121,9 @@ contains
       integer :: m
       call read_muse_cfg(path, ok, msg)
       if (.not. ok) call fatal('box_muse', trim(msg))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on.and..not.any(names=='all')) call add('O3_Om_cal')
+#endif
       if (any(names == 'all')) return
       if (len_trim(par_diag) > 0) call add(par_diag)
       if (len_trim(kd_diag) > 0) call add(kd_diag)   ! jsasaki 2026-11-22: review r2 #6
@@ -138,6 +161,28 @@ contains
       noclobber = .true.   ! jsasaki 2026-11-22: review r3 #1: the host NetCDF is created only if absent
       !---> jsasaki 2026-11-28: aggregation_sinking.md 5.2: the full receiver harvest per box (host bottom units, mg m-2),
       ! cumulative, as its own series for the reconciliation of the source ledger; defined before the output file is created
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call bind_particles()
+         harv_n=ndep+npair
+         allocate(harv_name(harv_n),harv_units(harv_n),harv_cum(nbox,harv_n))
+         harv_name(:ndep)=dep_pool(:ndep)
+         do k=1,ndep
+            harv_units(k)=trim(currency(index('cnp',dep_pool(k)(4:4))))//'/m^2'
+         end do
+         harv_name(ndep+1:)=pairs%collector
+         harv_units(ndep+1:)=pairs%units
+         harv_cum=0
+         inquire(file=trim(out_dir)//'/ownership.txt',exist=ex)
+         call require_fl(.not.ex,'ownership receipt already exists')
+         if (state_out/='') then
+            inquire(file=trim(state_out)//'/host.bin',exist=ex)
+            call require_fl(.not.ex,'host checkpoint already exists')
+            inquire(file=trim(state_out)//'/host.bin.sha256',exist=ex)
+            call require_fl(.not.ex,'host checkpoint seal already exists')
+         end if
+      else
+#endif
       if (ledger_harvest) then
          harv_n = ndep
          allocate(harv_name(harv_n), harv_units(harv_n), harv_cum(nbox, harv_n))
@@ -151,6 +196,9 @@ contains
          harv_cum = 0.0_rk
       end if
       !<--- jsasaki 2026-11-28
+#ifdef FABM_BOX_MUSE_FLUFF
+      end if
+#endif
       !---> jsasaki 2026-11-22: review r4 #2: a saved bed is loaded only after its manifest has been verified
       ! (muse/checkpoint_manifest.py verify writes STATEIN_VERIFIED, holding the verified directory, into the run dir)
       if (len_trim(state_in) > 0) then
@@ -221,6 +269,10 @@ contains
       integer :: m, j, b, q, ierr, st(MPI_STATUS_SIZE), hdr(3)   ! jsasaki 2026-11-23: bed_spinup.md 5.2: + replay flag (0 here)
       real(rk), allocatable :: v(:), oi(:,:)
       real(rk) :: inv(7)
+#ifdef FABM_BOX_MUSE_FLUFF
+      character(layout_size) :: layout
+      real(rk), allocatable :: credits(:,:)
+#endif
       real(rk) :: inv11(11), tr(4, nbox)   ! jsasaki 2026-11-22: review r2 #3
       character(len=64) :: suf
 
@@ -323,6 +375,22 @@ contains
       allocate(bud_bed(nbox, ncq), mass_bed(numc))
       bed_exp = 0.0_rk; wacc = 0.0_rk; feox = 0.0_rk; bud_bed = 0.0_rk; mass_bed = 0.0_rk
       allocate(bnd_cum(7, nbox), bnd_last(7, nbox)); bnd_cum = 0.0_rk; bnd_last = 0.0_rk   ! jsasaki 2026-11-23
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         allocate(credits(npair+credit_extra,nbox),bed_prev(7,nbox))
+         if (continuing) then
+            call ledger_checkpoint(.false.)
+         else
+            origin=t
+         end if
+         call require_fl(abs(t-window_start)<=time_tol.and.dt_bed==window_dt.and. &
+            abs(t_stop-window_stop)<=time_tol,'preflight clock')
+         call stage_ownership(oi)
+         do b=1,nbox
+            call handshake(b,b,layout)
+         end do
+      end if
+#endif
       allocate(v(len_init()))
       do b = 1, nbox
          hdr = [b, merge(1, 0, len_trim(state_in) > 0), 0]   ! jsasaki 2026-11-23: bed_spinup.md 5.2: not a replay
@@ -335,40 +403,54 @@ contains
             v(5 + m) = host_value(m, b)*map_scale(m)
          end do
          v(5 + nmap + 1:5 + nmap + noi) = oi(:, b)
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) then
+            v(6+nmap+noi:)=[migration(:,b),real(ownership,rk)]
+            call check_init(v)
+         end if
+#endif
          call MPI_Send(hdr, 3, MPI_INTEGER, b, tag_init, comm, ierr)   ! jsasaki 2026-11-23: bed_spinup.md 5.2
          call MPI_Send(v, len_init(), MPI_DOUBLE_PRECISION, b, tag_init, comm, ierr)
       end do
       do b = 1, nbox
          ! jsasaki 2026-11-22: review r2 #3: + the C, N, P, Si transferred from ERSEM (the initialisation ledger)
          call MPI_Recv(inv11, 11, MPI_DOUBLE_PRECISION, b, tag_reply, comm, st, ierr)
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) call MPI_Recv(credits(:,b),size(credits,1),MPI_DOUBLE_PRECISION,b,tag_credit,comm,st,ierr)
+#endif
          bed_inv(:, b) = inv11(1:7)
          tr(:, b) = inv11(8:11)
       end do
       !---> jsasaki 2026-11-22: review r2 #3: the initialisation ledger, before the coupled budget's baseline
-      if (all(tr >= 0.0_rk)) then
-         call logmsg('MUSE bed: initialisation ledger, domain (mmol): C N P Si transferred from ERSEM; MUSE start; '// &
-                     'difference (MUSE analytic pore water and minerals)')
-         write (line, '(2x,a,4es13.5)') 'transferred ', (sum(tr(j, :)*area), j = 1, 4)
-         call logmsg(trim(line))
-         write (line, '(2x,a,4es13.5)') 'MUSE start  ', (sum(bed_inv(j, :)*area), j = 1, 4)
-         call logmsg(trim(line))
-         write (line, '(2x,a,4es13.5)') 'difference  ', (sum((bed_inv(j, :) - tr(j, :))*area), j = 1, 4)
-         call logmsg(trim(line))
-         do b = 1, nbox
-            write (line, '(a,i3,a,4es13.5)') '  box ', b, ' difference (mmol m-2) C N P Si', bed_inv(1:4, b) - tr(:, b)
-            call logmsg(trim(line))
-         end do
-         if (len_trim(bed_init_file) > 0) call report_untransferred(bed_init_file)
-         ! jsasaki 2026-11-22: review r3 #7: the net adjustment against the full ERSEM bed, per element
-         if (len_trim(bed_init_file) > 0 .and. any(len_trim(src_name) > 0)) &
-            call report_source_ledger(bed_init_file, tr, bed_inv)
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call accept_opening(credits,tr)
+         call report_constructor(tr,credits(npair+5:,:))
+      else
+#endif
+         call report_constructor(tr,bed_inv)
+#ifdef FABM_BOX_MUSE_FLUFF
       end if
+#endif
       !<--- jsasaki 2026-11-22
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         if (.not.continuing) then
+            bed_inv0=bed_inv
+            bed_prev=bed_cur_all()
+         end if
+         t_last=t
+         t0_run=origin
+      else
+#endif
       bed_inv0 = bed_inv
       allocate(bed_prev(7, nbox))
       bed_prev = bed_cur_all()
       t_last = t
       t0_run = t
+#ifdef FABM_BOX_MUSE_FLUFF
+      end if
+#endif
       call logmsg('MUSE bed: one column per box on MPI ranks 1..nbox; configuration '//trim(path))
       do m = 1, nmap
          if (is_diag(m)) then
@@ -394,6 +476,30 @@ contains
       call logmsg(trim(line))
    end subroutine
 
+   ! Use the same pre-migration inventory for domain, box and source ledgers.
+   subroutine report_constructor(tr,opening)
+      real(rk), intent(in) :: tr(4,nbox),opening(7,nbox)
+      integer :: j,b
+      if (all(tr >= 0.0_rk)) then
+         call logmsg('MUSE bed: initialisation ledger, domain (mmol): C N P Si transferred from ERSEM; MUSE start; '// &
+                     'difference (MUSE analytic pore water and minerals)')
+         write (line, '(2x,a,4es13.5)') 'transferred ', (sum(tr(j, :)*area), j = 1, 4)
+         call logmsg(trim(line))
+         write (line, '(2x,a,4es13.5)') 'MUSE start  ', (sum(opening(j, :)*area), j = 1, 4)
+         call logmsg(trim(line))
+         write (line, '(2x,a,4es13.5)') 'difference  ', (sum((opening(j, :) - tr(j, :))*area), j = 1, 4)
+         call logmsg(trim(line))
+         do b = 1, nbox
+            write (line, '(a,i3,a,4es13.5)') '  box ', b, ' difference (mmol m-2) C N P Si', opening(1:4, b) - tr(:, b)
+            call logmsg(trim(line))
+         end do
+         if (len_trim(bed_init_file) > 0) call report_untransferred(bed_init_file)
+         ! jsasaki 2026-11-22: review r3 #7: the net adjustment against the full ERSEM bed, per element
+         if (len_trim(bed_init_file) > 0 .and. any(len_trim(src_name) > 0)) &
+            call report_source_ledger(bed_init_file, tr, opening)
+      end if
+   end subroutine
+
    subroutine read_bed_init(path, oi)
       ! ERSEM benthic states (box) -> MUSE initial values: mg C -> mmol C; Q7 to MUSE's om_init route
       character(len=*), intent(in)    :: path
@@ -402,6 +508,9 @@ contains
       real(rk) :: a(nbox)
       real(rk), parameter :: cm = 1.0_rk/12.011_rk
       call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) call require_unpacked(ncid)
+#endif
       do i = 1, noi
          select case (trim(oi_name(i)))
          case ('q6_c');     if (get('Q6_c')) oi(i, :) = a*cm
@@ -446,8 +555,7 @@ contains
    ! (their own units x m2, domain totals); they leave the system at the start by design (MUSE's analytic start)
    subroutine report_untransferred(path)
       character(len=*), intent(in) :: path
-      character(len=16), parameter :: nm(14) = [character(len=16) :: 'H1_c', 'H2_c', 'Y3_c', 'Q17_c', 'Q17_n', &
-         'Q17_p', 'G2_o', 'G3_c', 'K1_p', 'K3_n', 'K4_n', 'K_H2S_h', 'K_S0_e', 'ben_nit_G4n']
+      character(len=16), parameter :: nm(*) = untransferred
       integer :: ncid, iv, i
       real(rk) :: a(nbox)
       call nc(nf90_open(trim(path), nf90_nowrite, ncid), 'open '//trim(path))
@@ -540,6 +648,12 @@ contains
       real(rk) :: fo0(2), dbed
       real(rk) :: cum   ! jsasaki 2026-11-22: near-anoxia: cumulative ledger magnitude for the reconciliation floor
       integer :: jt; real(rk) :: c_old   ! jsasaki 2026-11-22: review r4 #7
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call exchange_segment(t)
+         return
+      end if
+#endif
       dt = t - t_last
       if (dt <= 0.0_rk) return
       ! diagnostics (TA, bed PAR) of the accepted state
@@ -699,6 +813,9 @@ contains
       v = 0.0_rk
       v(1) = t - t0_run
       do b = 1, nbox
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) v(1)=accepted_s
+#endif
          call MPI_Send(v, len_step(), MPI_DOUBLE_PRECISION, b, tag_out, comm, ierr)
       end do
    end subroutine

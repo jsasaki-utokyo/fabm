@@ -14,6 +14,10 @@ program box_muse_replay
    use mpi
    use box_muse_cfg, only: mrk, read_muse_cfg, len_init, len_step, len_reply, nmap, ndep, tag_init, tag_step, &
                            tag_out, tag_fin, tag_reply, tag_save
+#ifdef FABM_BOX_MUSE_FLUFF
+   use box_fluff_protocol
+   use box_muse_cfg, only: fluff_on,continuing,npair,state_in
+#endif
    use box_muse_server, only: muse_server_run
    implicit none
    integer, parameter :: rk = mrk, maxsave = 64
@@ -21,6 +25,10 @@ program box_muse_replay
    integer :: box = 0, ncycle = 1, agg = 1, fix_days = 0, fix_ref = 11, nsave = 0
    real(rk) :: out_dt_d = 1._rk, save_days(maxsave) = -1._rk
    logical :: have_state = .true.
+#ifdef FABM_BOX_MUSE_FLUFF
+   character(1024) :: host_config='box.nml'
+   namelist /replay/ host_config
+#endif
    namelist /replay/ muse_cfg, recording, mode, box, ncycle, agg, fix_days, fix_ref, out_dt_d, save_days, have_state
    integer :: ierr, rank, nproc, u, ios, hdr(3), ls, li, n, i, j, k, nst, c, nev
    real(rk) :: h7(7), tag, t_first, span, t_off, t_end_step, next_out, dsum, w
@@ -52,6 +60,14 @@ program box_muse_replay
    li = len_init(); ls = len_step()
    open(newunit=u, file=trim(recording), access='stream', form='unformatted', status='old', action='read', iostat=ios)
    if (ios /= 0) call stop_all('box_muse_replay: cannot open '//trim(recording))
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (fluff_on) then
+      call replay_fluff()
+      write(*,'(a)') 'box_muse_replay: done'
+      call MPI_Finalize(ierr)
+      stop
+   end if
+#endif
    read(u, iostat=ios) h7
    if (ios /= 0 .or. nint(h7(1)) /= li .or. nint(h7(2)) /= ls .or. nint(h7(3)) /= nmap .or. nint(h7(4)) /= ndep) &
       call stop_all('box_muse_replay: the recording does not match the MUSE configuration (message lengths)')
@@ -158,6 +174,9 @@ program box_muse_replay
    call MPI_Finalize(ierr)
 
 contains
+#ifdef FABM_BOX_MUSE_FLUFF
+#include "box_fluff_replay.inc"
+#endif
 
    subroutine send_init()
       real(rk) :: rr(11)

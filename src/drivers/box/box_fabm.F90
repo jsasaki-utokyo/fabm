@@ -32,6 +32,11 @@ module box_fabm
    public init_fabm, initialize_state, bio_step, link_state_global, prepare, vertical_movement, compute_totals, state_mass, &
           check_finite_used, benthic_step, report_bio_statistics
    public model, n_int, n_bt, n_sf, numc, ncq, cc, w_int, w_bt, w_sf, cq_names, cq_units, t_model
+#ifdef FABM_BOX_MUSE_FLUFF
+   public link_state, linked_state_valid, t_step, stage, stage_t0, stage_h, in_step, stage_bad
+   public sflux_acc, bflux_acc, led_acc, led_hz_acc, led_face_before
+   public rep_box_count, n_substep_events, n_clip_events, n_invalid, n_nonfinite, max_depth, smallest_dt
+#endif
    public rep_mass, rep_cq, sflux_cq, bflux_cq, record_fluxes
    public rep_box_mass   ! jsasaki 2026-11-22: box-ersem PFT niche budget: per-box repair booking in main
    public ledger_face_begin, ledger_face_end   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
@@ -248,11 +253,20 @@ contains
       end if
       !---> jsasaki 2026-12-12: spring_t57.md 18.11: the excess bed stress of the settled phytoplankton (ERSEM phyto_bed)
       hid = model%get_horizontal_variable_id(type_horizontal_standard_variable(name='box_bed_stress_excess', units='Pa'))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if ((associated(hid%variable).or.muse_uses_excess).and..not.bed_excess_active) &
+         call fatal('init_fabm','a model asks for box_bed_stress_excess but no bed_excess_file is given')
+      if (bed_excess_active.and..not.(associated(hid%variable).or.muse_uses_excess)) &
+         call fatal('init_fabm','bed_excess_file is given but no model asks for box_bed_stress_excess')
+      if (associated(hid%variable).and.muse_uses_excess) call fatal('init_fabm','second particle erosion owner')
+      if (associated(hid%variable)) then
+#else
       if (associated(hid%variable) .and. .not. bed_excess_active) call fatal('init_fabm', 'a model asks for '// &
          'box_bed_stress_excess but no bed_excess_file is given')
       if (bed_excess_active .and. .not. associated(hid%variable)) call fatal('init_fabm', 'bed_excess_file is given but '// &
          'no model asks for box_bed_stress_excess')
       if (bed_excess_active) then
+#endif
          call model%link_horizontal_data(type_horizontal_standard_variable(name='box_bed_stress_excess', units='Pa'), tau_exc_fluff)
          call logmsg('  box_bed_stress_excess linked from the bed excess file (piecewise constant per operator record)')
       end if
@@ -611,6 +625,9 @@ contains
       real(rk), target, intent(in) :: c(nlayer, nbox, numc)
       real(rk), intent(out) :: rhs(nlayer, nbox, numc)
       real(rk) :: fpel(n_int), fsf(n_sf), fben(n_bt), dy(nlayer, n_int), wst
+#ifdef FABM_BOX_MUSE_FLUFF
+      real(rk) :: number_before
+#endif
       integer :: b, n, k0, q
       logical :: ok
       rhs = 0.0_rk
@@ -647,7 +664,13 @@ contains
          end if
          fpel = 0.0_rk
          fben = 0.0_rk
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (aggregate_count_id>0) number_before=fpel(aggregate_count_id)
+#endif
          call model%get_bottom_sources(b, fpel, fben)
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (aggregate_count_id>0) fben(count_bottom_id)=fben(count_bottom_id)+number_before-fpel(aggregate_count_id)
+#endif
          rhs(k0, b, 1:n_int) = rhs(k0, b, 1:n_int) + fpel/thick(k0, b)
          if (n_bt > 0) rhs(k0, b, n_int+1:n_int+n_bt) = fben
          if (record_fluxes .and. in_step) then

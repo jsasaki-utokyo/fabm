@@ -23,6 +23,9 @@ program fabm_box
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed on MPI ranks 1..nbox (box_muse, box_muse_server)
    use box_muse
+#ifdef FABM_BOX_MUSE_FLUFF
+   use box_fluff_protocol, only: origin, accepted_s, window_stop, window_end
+#endif
 #endif
 
    implicit none
@@ -50,6 +53,60 @@ program fabm_box
    character(len=512) :: line
    character(len=16) :: tail   ! jsasaki 2026-11-22: muse-ersem-box review r4 #6: the bed-hook column
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   integer :: output_phase=0,steps_before=0
+   logical :: output_due
+   real(rk) :: interval_start
+   real(rk), allocatable :: interval_mass(:,:)
+   ! Only enabled runs allocate a beginning-of-segment rollback image.
+   type host_image
+      real(rk), allocatable :: sflux_acc(:,:),bflux_acc(:,:),led_acc(:,:),led_hz_acc(:,:),led_face_before(:,:),book_acc(:)
+      logical :: in_step,stage_bad
+      integer :: stage
+      real(rk) :: t_step,stage_t0,stage_h
+      real(rk), allocatable :: rep_mass(:)
+      real(rk), allocatable :: tr_change(:)
+      real(rk), allocatable :: sk_change(:)
+      real(rk), allocatable :: bio_change(:)
+      real(rk), allocatable :: book_cum(:)
+      real(rk), allocatable :: vdt(:)
+      real(rk), allocatable :: cc(:,:)
+      real(rk), allocatable :: vol(:,:)
+      real(rk), allocatable :: tbud_river(:,:)
+      real(rk), allocatable :: tbud_obc_in(:,:)
+      real(rk), allocatable :: tbud_obc_out(:,:)
+      real(rk), allocatable :: tbud_pe(:,:)
+      real(rk), allocatable :: tbud_vc(:,:)
+      real(rk), allocatable :: tbud_ex(:,:)
+      real(rk), allocatable :: rep_box_mass(:,:)
+      real(rk), allocatable :: rep_cq(:,:)
+      real(rk), allocatable :: sflux_cq(:,:)
+      real(rk), allocatable :: bflux_cq(:,:)
+      real(rk), allocatable :: led_cum(:,:)
+      real(rk), allocatable :: led_hz_cum(:,:)
+      real(rk), allocatable :: led_face_cum(:,:)
+      real(rk), allocatable :: bud(:,:,:)
+      real(rk), allocatable :: bacc(:,:,:)
+      integer(8), allocatable :: rep_box_count(:,:)
+      integer :: current_rec
+      integer :: max_depth
+      integer :: max_substeps_used
+      integer(8) :: n_rhs_evals
+      integer(8) :: n_euler_fallback
+      integer(8) :: n_substep_events
+      integer(8) :: n_clip_events
+      integer(8) :: n_invalid
+      integer(8) :: n_nonfinite
+      integer(8) :: n_substeps_total
+      integer(8) :: n_pieces_total
+      integer(8) :: n_retries_total
+      integer :: nvol_checks
+      real(rk) :: t_model
+      real(rk) :: smallest_dt
+      real(rk) :: max_volume_drift
+   end type
+   type(host_image) :: saved
+#endif
    allocate(type_box_driver::driver)
    call fabm_initialize_library()
 
@@ -63,6 +120,9 @@ program fabm_box
    call logmsg('FABM box driver; configuration: '//trim(cfg))
    call read_config(cfg)
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (benthic_model=='muse') call select_fluff(benthic_config,cfg,fabm_yaml)
+#endif
    call open_operator(operator_file, exchange_file)
    if (len_trim(shear_file) > 0) call open_shear(shear_file)   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
    if (len_trim(bed_excess_file) > 0) call open_bed_excess(bed_excess_file)   ! jsasaki 2026-12-12: spring_t57.md 18.11
@@ -81,8 +141,20 @@ program fabm_box
    end if
    if (t_start < rec_time(1) - 1.0e-6_rk .or. t_stop > rec_time(nrec+1) + 1.0e-6_rk .or. .not. t_stop > t_start) &
       call fatal('fabm_box', 'start/stop must lie inside the operator period and stop > start')
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (continuing) then
+      call resume_geometry(t_start)
+      ! A final checkpoint can also fall inside a biological step. Finish
+      ! that step on its original grid before advancing the output phase.
+      steps_before=floor((accepted_s+time_tol)/dt_bio)
+      nsteps=ceiling((t_stop-origin-time_tol)/dt_bio)-steps_before
+   else
+#endif
    ! jsasaki 2026-11-22: review r2 #6: a final partial step reaches the exact stop (no multiple of dt_bio required)
    nsteps = ceiling((t_stop - t_start)/dt_bio - time_tol/dt_bio)
+#ifdef FABM_BOX_MUSE_FLUFF
+   end if
+#endif
    if (nsteps < 1) call fatal('fabm_box', 'stop must be later than start')
    nout = nint(output_interval/dt_bio)
    call logmsg('period: '//model_time_string(t_start)//' to '//model_time_string(t_stop))
@@ -91,7 +163,11 @@ program fabm_box
    call logmsg(trim(line))
 
    ! geometry and environment at the start
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (.not.continuing) call read_initial_volume(t_start)
+#else
    call read_initial_volume(t_start)
+#endif
    allocate(thick(nlayer, nbox), zdepth(nlayer, nbox), pres(nlayer, nbox), hcol(nbox))
    call load_record(record_of_time(t_start))
    call update_geometry()
@@ -114,10 +190,23 @@ program fabm_box
    call init_transport(n_int, npd, closure, vertical_closure, max_courant, max_substeps)
    t_model = t_start
    call initialize_state()
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (continuing) then
+      call water_checkpoint(.false.)
+   else
+      if (fluff_on) call initial_number()
+      if (len_trim(init_file)>0) call read_init_file(init_file)
+   end if
+#else
    if (len_trim(init_file) > 0) call read_init_file(init_file)
+#endif
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box review r1 #1: the receivers start empty (the bed ranks hold the initial bed)
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (benthic_model=='muse'.and..not.fluff_on) call muse_clear_receivers(benthic_config)
+#else
    if (benthic_model == 'muse') call muse_clear_receivers(benthic_config)
+#endif
    ! jsasaki 2026-11-22: muse-ersem-box review r2 #2: a MUSE run never replaces an earlier output file
    if (benthic_model == 'muse') call muse_preflight(benthic_config, output_file)
 #endif
@@ -134,6 +223,13 @@ program fabm_box
    allocate(br0(nbox, n_int), bi0(nbox, n_int), bo0(nbox, n_int), bp0(nbox, n_int), bv0(nbox, n_int))
    allocate(bx0(nbox, n_int))   ! jsasaki 2026-11-22: review r2 #4
    tr_change = 0.0_rk; sk_change = 0.0_rk; bio_change = 0.0_rk
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (fluff_on) then
+      record_fluxes=output_budgets
+      call refresh_outputs(t_start)
+      call muse_init(benthic_config,t_start,dt_bio)
+   end if
+#endif
    call state_mass(cc, mass_start)
    call compute_totals(cc, tot0)
 
@@ -142,22 +238,47 @@ program fabm_box
    bud_total0 = sum(tot0, dim=1)
    record_fluxes = output_budgets
    call refresh_outputs(t_start)
-   call write_output(t_start, tot0)
-   call budget_init()   ! jsasaki 2026-11-22: box-ersem PFT niche tests: per-box budget CSV (off when no state listed)
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (continuing) then
+      call budget_init()
+      call budget_checkpoint(.false.)
+   else
+#endif
+      call write_output(t_start, tot0)
+      call budget_init()
+#ifdef FABM_BOX_MUSE_FLUFF
+   end if
+#endif
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box: the bed columns start from the initial bottom water
+#ifdef FABM_BOX_MUSE_FLUFF
+   if (benthic_model=='muse'.and..not.fluff_on) call muse_init(benthic_config,t_start,benthic_interval*dt_bio)
+#else
    if (benthic_model == 'muse') call muse_init(benthic_config, t_start, benthic_interval*dt_bio)
+#endif
 #endif
 
    ! ------------------------------------------------------------------------------------------------ time loop
    wall_tr = 0.0_rk; wall_sk = 0.0_rk; wall_bio = 0.0_rk
    call system_clock(cstart, crate)
    do istep = 1, nsteps
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (continuing) then
+         t=max(t_start,origin+(steps_before+istep-1)*dt_bio)
+         tend=min(t_stop,origin+(steps_before+istep)*dt_bio)
+      else
+#endif
       t = t_start + (istep - 1)*dt_bio
       tend = min(t_start + istep*dt_bio, t_stop)   ! jsasaki 2026-11-22: review r2 #6: partial final step
+#ifdef FABM_BOX_MUSE_FLUFF
+      end if
+#endif
       if (istep == nsteps) tend = t_stop
       do while (t < tend - time_tol)
          ! the piece of this step inside one record
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) call save_segment()
+#endif
          ir = record_of_time(t)
          tp1 = min(tend, rec_time(ir + 1))
          dtp = tp1 - t
@@ -231,12 +352,26 @@ program fabm_box
          bud(:, :, it_repair) = rep_cq
          call system_clock(c1)
          wall_bio = wall_bio + real(c1 - c0, rk)/crate
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) then
+            if (nbs>0) call budget_begin()
+            call muse_step(tp1)
+            if (rejected) then
+               call restore_segment()
+               call abort_segment()
+            end if
+            if (nbs>0) call budget_add(10)
+         end if
+#endif
          t = tp1
       end do
 
       ! 4. benthic hook (MUSE)
       ! jsasaki 2026-11-22: muse-ersem-box: the MUSE bed step (from the previous bed step to tend; also at the last step)
       ! jsasaki 2026-11-22: PFT niche budget: the hook term is booked only when a hook runs (review b2 #1)
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (.not.fluff_on) then
+#endif
       if (benthic_model == 'muse' .and. (mod(istep, benthic_interval) == 0 .or. istep == nsteps)) then
 #ifdef BOX_MUSE
          if (nbs > 0) call budget_begin()
@@ -250,7 +385,23 @@ program fabm_box
          if (nbs > 0) call budget_add(10)
       end if
 
+#ifdef FABM_BOX_MUSE_FLUFF
+      end if
+      ! Only the full window closes a partial interval. A checkpoint leg
+      ! advances the phase on the original biological grid, even at tag_fin.
+      if (fluff_on) then
+         output_due=istep==nsteps.and.window_stop==window_end
+         if (abs(tend-(origin+(steps_before+istep)*dt_bio))<=time_tol) then
+            output_phase=mod(output_phase+1,nout)
+            output_due=output_due.or.output_phase==0
+         end if
+      else
+         output_due=mod(istep,nout)==0.or.istep==nsteps
+      end if
+      if (output_due) then
+#else
       if (mod(istep, nout) == 0 .or. istep == nsteps) then
+#endif
          call compute_totals(cc, tot1)
          ! jsasaki 2026-11-22: review r2 #7: forcing and geometry of the record valid at the output time (at the
          ! operator's final endpoint the last record); the integrated volume is kept
@@ -264,6 +415,14 @@ program fabm_box
          if (benthic_model == 'muse') call muse_output(tend)
 #endif
       end if
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on.and.fluff_save_steps>0.and.istep<nsteps) then
+         if (mod(steps_before+istep,fluff_save_steps)==0) then
+            call save_columns(.false.)
+            call budget_checkpoint(.true.)
+         end if
+      end if
+#endif
       if (mod(istep, max(1, nsteps/10)) == 0) then
          write (line, '(a,a,a,i3,a)') '  ', model_time_string(tend), '  ', nint(100.0*istep/nsteps), ' %'
          call logmsg(trim(line))
@@ -365,7 +524,17 @@ program fabm_box
 #ifdef BOX_MUSE
    ! jsasaki 2026-11-22: muse-ersem-box: the bed ranks save their state (state_out) and stop; MPI ends
    if (benthic_model == 'muse') then
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call save_columns(.true.)
+         if (checkpoint_unit/=0) call budget_checkpoint(.true.)
+         call muse_mpi_end()
+      else
+         call muse_finish(.true.)
+      end if
+#else
       call muse_finish(.true.)
+#endif
    else
       call muse_mpi_end()
    end if
@@ -373,6 +542,9 @@ program fabm_box
    call logmsg('fabm_box: done')
 
 contains
+#ifdef FABM_BOX_MUSE_FLUFF
+#include "box_fluff_segment.inc"
+#endif
 
    !---> jsasaki 2026-11-22: box-ersem PFT niche tests (TB-FVCOM box-ersem/docs/phytoplankton_types.md 11.2): per-box
    ! budget CSV of the interior states listed in budget_states. Per output interval and box: the column inventory at
@@ -401,6 +573,10 @@ contains
       open (newunit=ubud, file=budget_file, status='replace', action='write')
       write (ubud, '(a)') 'time_s,time,box_index,state,inventory,transport,exchange,river,obc_in,obc_out,pe,vcorr,'// &
          'sinking,fabm,hook,repair,vdt'
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) allocate(interval_mass(nbox,nbs))
+      if (continuing) return  ! previous output already belongs to the preceding leg
+#endif
       call budget_write(t_start)
    end subroutine budget_init
 
@@ -443,6 +619,12 @@ contains
       character(len=2048) :: row
       character(len=32) :: num
       call budget_mass(mb1)
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         interval_start=tw
+         interval_mass=mb1(:,ibs)
+      end if
+#endif
       do bb = 1, nbox
          do i = 1, nbs
             write (num, '(f0.1)') tw
@@ -524,6 +706,9 @@ contains
       integer :: ncid, iv, ios, j, b, l
       real(rk) :: a2(nlayer, nbox), a1(nbox)
       call nccheck(nf90_open(path, nf90_nowrite, ncid), 'open '//trim(path))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) call require_unpacked(ncid)
+#endif
       do j = 1, numc
          if (j <= n_int) then
             ios = nf90_inq_varid(ncid, trim(names(j)), iv)

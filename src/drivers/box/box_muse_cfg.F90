@@ -2,7 +2,9 @@
 ! The namelist &box_muse sits in the MUSE configuration file (box_run%benthic_config), next to MUSE's own groups
 ! (&column, &params, ...). Rank 0 (the box driver) and every bed rank read it.
 module box_muse_cfg
-
+#ifdef FABM_BOX_MUSE_FLUFF
+   use sed_fluff, only: fluff_state, fluff_config, fluff_read, fluff_check, fluff_dom_required, fl_units, fl_elements
+#endif
    implicit none
 
    public
@@ -90,6 +92,33 @@ module box_muse_cfg
    ! P, Si, S, Fe, Ca); zero when the features are off
    integer, parameter :: nblk = 15
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   type particle_pair
+      integer :: slot, element, bottom=0, mobile_id=0, pigment=0
+      character(64) :: source, collector, mobile, units, mobile_units
+      real(mrk) :: scale, inverse
+   end type
+   type(particle_pair), allocatable :: pairs(:)
+   type(fluff_config) :: particle_cfg
+   logical :: fluff_on=.false., continuing=.false.
+   integer :: npair=0, nroutes=0
+   character(1024) :: selected_cfg=''
+   character(64) :: bypass_pool(maxm)='', route_pool(maxm)
+   character(8) :: route_target(maxt,maxm)
+   real(mrk) :: route_fraction(maxt,maxm), route_scale(maxm)
+   integer :: dom_only(9)=0
+   character(16), parameter :: solute(17)=[character(16)::'O2','NO3','NH4','PO4','Si','H2S','DIC','TA', &
+      'DOC','DON','DOP','DOCSL','DONSL','DOPSL','DOCR','DONR','DOPR']
+   character(16), parameter :: host_sol(17)=[character(16)::'O2_o','N3_n','N4_n','N1_p','N5_s','pel_sulfur_H2S', &
+      'O3_c','O3_TA','R1_c','R1_n','R1_p','R2_c','R2_n','R2_p','R3_c','R3_n','R3_p']
+   character(16), parameter :: sol_units(17)=[character(16)::'mmol O_2/m^3','mmol N/m^3','mmol N/m^3', &
+      'mmol P/m^3','mmol Si/m^3','mmol S/m^3','mmol C/m^3','mmol/m^3', &
+      'mg C/m^3','mmol N/m^3','mmol P/m^3','mg C/m^3','mmol N/m^3','mmol P/m^3','mg C/m^3','mmol N/m^3','mmol P/m^3']
+   character(8), parameter :: currency(5)=[character(8)::'mg C','mmol N','mmol P','mmol Si','umol Fe']
+   integer :: fluff_save_steps=0
+   character(32) :: fluff_window_end=''  ! UTC end of the full run when stop cuts a leg short
+   namelist /box_muse/ bypass_pool,fluff_save_steps,fluff_window_end
+#endif
    namelist /box_muse/ map_species, map_water, map_delta, map_scale, dep_pool, dep_scale, dep_species, dep_fraction, &
                        par_diag, kd_diag, book_diag, book_cq, book_scale, src_name, src_elem, src_weight, &
                        src_n2_name, src_n2_weight, &   ! jsasaki 2026-11-22: review r4 #5
@@ -115,6 +144,7 @@ module box_muse_cfg
 contains
 
    subroutine read_muse_cfg(path, ok, msg)
+      use muse_engine, only: has_group
 #ifdef MUSE_GCLASS
       use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
 #endif
@@ -122,6 +152,15 @@ contains
       logical,          intent(out) :: ok
       character(len=*), intent(out) :: msg
       integer :: u, ios, m
+#ifdef FABM_BOX_MUSE_FLUFF
+      type(fluff_state), allocatable :: tmp
+      if (selected_cfg/='') then
+         ok=path==selected_cfg
+         msg=''
+         if (.not.ok) msg='MUSE configuration changed after selection'
+         return
+      end if
+#endif
       ok = .false.
       open (newunit=u, file=trim(path), status='old', action='read', iostat=ios)
       if (ios /= 0) then
@@ -129,6 +168,19 @@ contains
          return
       end if
       read (u, nml=box_muse, iostat=ios)
+      if (has_group(u,'fluff')) then
+#ifdef FABM_BOX_MUSE_FLUFF
+         call fluff_read(u,tmp,path(:index(path,'/',back=.true.)))
+         fluff_on=allocated(tmp)
+         if (fluff_on) particle_cfg=tmp%cfg
+#else
+         if (requested(u)) then
+            close(u)
+            msg='enabled &fluff requires FABM_BOX_MUSE_FLUFF=ON'
+            return
+         end if
+#endif
+      end if
       close (u)
       if (ios /= 0) then
          msg = 'error reading namelist box_muse in '//trim(path)
@@ -186,6 +238,15 @@ contains
          msg = 'box_muse: book_so4 needs reset_so4 = .true. and SO4 absent from map_species'
          return
       end if
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         if (.not.build_tables(msg)) return
+      else if (any(bypass_pool/='')) then
+         msg='bypass_pool requires enabled fluff'
+         return
+      end if
+      selected_cfg=path
+#endif
       ok = .true.
       msg = ''
    end subroutine
@@ -245,20 +306,51 @@ contains
    end function
 #endif
 
+#ifdef FABM_BOX_MUSE_FLUFF
+#include "box_fluff_tables.inc"
+#else
+   ! Pre-fluff engines have no sed_fluff module. Accept the complete disabled
+   ! namelist without opening a water file, including enabled after other keys.
+   logical function requested(u)
+      integer, intent(in) :: u
+      integer :: ios
+      logical :: enabled,return_fast
+      character(256) :: water_file,water_only(6),law,incorporation,erosion,initial,budget,live_mode
+      real(mrk) :: h_fluff,sd,d_inter,er,max_rel,tau_ce_fluff,source_depth,stress_pa,initial_number
+      real(mrk) :: initial_c(16),initial_n(16),initial_p(16),initial_si(16),initial_fe(16)
+      namelist /fluff/ enabled,water_only,law,h_fluff,incorporation,sd,d_inter,erosion,er,max_rel,tau_ce_fluff, &
+         initial,source_depth,initial_c,initial_n,initial_p,initial_si,initial_fe,initial_number,budget,water_file, &
+         stress_pa,return_fast,live_mode
+      enabled=.false.
+      rewind(u)
+      read(u,nml=fluff,iostat=ios)
+      requested=enabled.or.ios/=0
+   end function
+#endif
+
    ! message lengths (reals)
    integer function len_init()
       len_init = 5 + nmap + noi   ! hw, T, S, PAR, dt_bed, mapped water, initial values
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) len_init=len_init+npair+1
+#endif
    end function
    integer function len_step()
       ! t, dt, hw, T, S, PAR, mapped water, harvested deposition, erosion rate, forcing record start
       ! jsasaki 2026-11-22: review r2 #7: + the start time of the forcing record (s since the run start)
       len_step = 8 + nmap + ndep
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) len_step=len_step+npair+3
+#endif
    end function
    integer function len_reply()
       ! w(nmap), cumulative exchange acc(nmap), inventories(7), exports(4), Fe-ox O2 and TA (cumulative), nsplit, ok,
       ! resuspended amounts of this step (nres, mmol m-2)
       ! jsasaki 2026-11-23: + the boundary block (nblk; sulfur_unification.md 4.3, bed_spinup.md 5.7)
       len_reply = 2*nmap + 7 + 4 + 2 + 2 + nres + nblk
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) len_reply=len_reply+2*npair+26
+#endif
    end function
    ! jsasaki 2026-11-23: offset of the boundary block in the reply (so4_book at off_blk() + 1, ext_in at + 2..8, bur at
    ! + 9..15)

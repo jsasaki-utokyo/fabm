@@ -1,0 +1,2 @@
+   character(*), parameter :: fl_python='@BOX_FLUFF_PYTHON@', fl_driver='@CMAKE_CURRENT_SOURCE_DIR@/fluff_preflight.py'
+   character(*), parameter :: fl_muse='@_muse_root@', fl_ersem='@FABM_ERSEM_BASE@/src'

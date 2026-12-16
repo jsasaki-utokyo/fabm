@@ -18,6 +18,10 @@ module box_muse_server
                            rec_forcing, bed_box_dir, tag_save, &   ! jsasaki 2026-11-23: bed_spinup.md 4.2-5.3
                            bed_snap_days, &   ! jsasaki 2026-11-23: bed_spinup.md 5.3
                            bed_hold_dir   ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b)
+#ifdef FABM_BOX_MUSE_FLUFF
+   use box_muse_cfg, only: fluff_on, continuing, pairs, npair, particle_cfg, nroutes, route_target
+   use box_fluff_protocol
+#endif
    use muse_engine, engine_hold_acc => hold_acc
 
    implicit none
@@ -46,8 +50,15 @@ module box_muse_server
    integer :: hold_id(6) = 0
    real(rk) :: hold_acc(6) = 0._rk   ! jsasaki 2026-11-24: held change since the last record (mmol m-2)
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   character(8), parameter :: shadow_id='SHADOW03'
+   character(1024) :: diagnostic_headers(6)=''
+#endif
 contains
 
+#ifdef FABM_BOX_MUSE_FLUFF
+#include "box_fluff_column.inc"
+#endif
    subroutine muse_server_run(comm, rank, cfg_path)
       integer,          intent(in) :: comm, rank
       character(len=*), intent(in) :: cfg_path
@@ -71,6 +82,14 @@ contains
       real(rk) :: dt_bed, so4sw, tsec, dtd, t0d, amt, fe, fox, o2a, inv(7)
       logical :: have_state, done
 
+#ifdef FABM_BOX_MUSE_FLUFF
+      character(layout_size) :: layout
+      integer :: negotiated,seq
+      real(rk), allocatable :: credits(:)
+      real(rk) :: stock0(5,nfl),wet0
+      type(fluff_flux) :: before
+      logical :: hold_segment
+#endif
       call read_muse_cfg(cfg_path, ok, msg)
       if (.not. ok) call die('box_muse server: '//trim(msg))
       ! MUSE's own groups (as sed_host_x x_init)
@@ -99,14 +118,41 @@ contains
       if (has_group(u, 'process47')) then
          rewind(u); read(u, nml=process47, iostat=ios); if (ios /= 0) call die('box_muse server: &process47')
       end if
+#ifdef FABM_BOX_MUSE_FLUFF
+      call read_fluff(u,cfg_path(:index(cfg_path,'/',back=.true.)))
+      call require_fl(allocated(layer).eqv.fluff_on,'activation changed')
+      if (fluff_on) then
+         layer%cfg%fast=particle_cfg%fast
+         call fluff_check(layer%cfg)
+         do m=1,nroutes
+            do k=1,maxt
+               if (route_target(k,m)/='') seq=species_index(route_target(k,m))
+            end do
+         end do
+      end if
+#endif
       close(u)
 
       ! initial message from rank 0: box index, state flag; hw, T, S, PAR, dt_bed, mapped water, initial values
+#ifdef FABM_BOX_MUSE_FLUFF
+      ! Probe preserves the disabled wire. A peer cannot silently select the other protocol.
+      call MPI_Probe(0,MPI_ANY_TAG,comm,st,ierr)
+      call require_fl((st(MPI_TAG)==tag_layout).eqv.fluff_on,'protocol mismatch')
+      if (fluff_on) call server_hello(layer%cfg,negotiated,layout)
+#endif
       allocate(v(len_init()))
       call MPI_Recv(hdr, 3, MPI_INTEGER, 0, tag_init, comm, st, ierr)   ! jsasaki 2026-11-23: + replay flag
       call MPI_Recv(v, len_init(), MPI_DOUBLE_PRECISION, 0, tag_init, comm, st, ierr)
       ibox = hdr(1); have_state = hdr(2) == 1
       replay = hdr(3) == 1   ! jsasaki 2026-11-23: bed_spinup.md 5.2: the replay driver names the box explicitly
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call require_fl(negotiated==ibox.and.(have_state.eqv.(state_in/='')),'wrong opening identity')
+         call check_init(v)
+         if (replay) rec_forcing=.false.
+         if (continuing) call require_fl(spinup_d==0,'continuation excludes spin-up')
+      end if
+#endif
       if (ibox /= rank .and. .not. replay) call die('box_muse server: box index differs from the rank')
       !---> jsasaki 2026-11-23: bed_spinup.md 4.2-4.3: the per-box bed configuration, read on every launch before setup
       if (len_trim(bed_box_dir) > 0) call read_bed_box(ibox, f_fe_in)
@@ -179,7 +225,18 @@ contains
          write(ulog, '(a,es14.6,a,f10.6)') 'bed_box: reactive Fe(III) input ', f_fe_in, ' mmol m-2 d-1; erosion factor ', er_fac
       end if
       !<--- jsasaki 2026-11-23
+#ifdef FABM_BOX_MUSE_FLUFF
+      ! initial_state adds lab_c *after* loading sediment. The verified bed
+      ! already owns its pore DOM, both for a seed and for a continuation.
+      if (fluff_on.and.have_state) then
+         write(ulog, '(a,es14.6)') 'Loaded bed, suppressing configured lab_c (mmol C m-2): ',lab_c
+         lab_c=0._rk
+      end if
+#endif
       call initial_state()
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on.and..not.have_state) call verify_constructor(v(6+nmap:5+nmap+noi))
+#endif
       !---> jsasaki 2026-11-22: review r1 #2: ERSEM's Q7 starts in MUSE's slow class (OMs/ONs/OPs), the class its
       ! deposition goes to; the engine's om_init route puts it into OMr (with q6_split(3) = 0 OMr holds only Q7)
       ! jsasaki 2026-11-23: bed_spinup.md 4.3: with om_init = toc (the given POC profile of the per-box configuration)
@@ -198,12 +255,19 @@ contains
       !---> jsasaki 2026-11-22: review r1 #8: the shadow Fe2 of a saved run is carried across the restart (mmol m-2)
       if (have_state) then
          write(sfile, '(a,"/box_",i3.3,".shadow")') trim(state_in), ibox
-         open(newunit=u, file=trim(sfile), status='old', action='read', iostat=ios)
-         if (ios /= 0) call die('box_muse server: cannot open '//trim(sfile))
-         read(u, *) fe
-         close(u)
-         w(iFe2) = fe / hw
-         write(ulog, '(a,es14.6,a)') 'shadow Fe2 from the saved run: ', fe, ' mmol m-2'
+#ifdef FABM_BOX_MUSE_FLUFF
+         ! The paired shadow is read after the native budget reset below.
+         if (.not.continuing) then
+#endif
+            open(newunit=u, file=trim(sfile), status='old', action='read', iostat=ios)
+            if (ios /= 0) call die('box_muse server: cannot open '//trim(sfile))
+            read(u, *) fe
+            close(u)
+            w(iFe2) = fe / hw
+            write(ulog, '(a,es14.6,a)') 'shadow Fe2 from the saved run: ', fe, ' mmol m-2'
+#ifdef FABM_BOX_MUSE_FLUFF
+         end if
+#endif
       end if
       !<--- jsasaki 2026-11-22
       do m = 1, nmap
@@ -221,6 +285,18 @@ contains
          call hold_apply('load')
       end if
       call reset_budgets(inv0x)
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         if (continuing) then
+            call shadow_file(sfile,ibox,.false.,next_snap)
+         else if (bed_snap_days>0) then
+            next_snap=bed_snap_days
+         end if
+         allocate(credits(npair+credit_extra))
+         call migrate(v,credits)
+      end if
+      if (.not.fluff_on) call open_outputs()
+#else
       open(newunit=uflux, file=trim(bdir)//'/flux.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
       if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/flux.csv')
       call write_flux_header()
@@ -246,7 +322,12 @@ contains
       write(ucpl, '(a)') ''
       call write_coupling(0._rk)
       !<--- jsasaki 2026-11-22
+#endif
       inv = inventories()
+#ifdef FABM_BOX_MUSE_FLUFF
+      ! tr4 describes construction only. Live transfers have separate credits.
+      if (fluff_on) inv=credits(npair+5:)
+#endif
       !---> jsasaki 2026-11-22: review r2 #3: the initialisation ledger: C, N, P, Si transferred from ERSEM's bed state
       ! (organic matter, calcite, pore-water Si, fauna) against MUSE's initial inventory; the difference is MUSE's analytic
       ! start (pore water DIC, NO3, NH4, PO4, Fe-bound P, diagnostic bacteria), recorded before the budget baseline
@@ -260,14 +341,37 @@ contains
          write(ulog, '(a,4es14.6)') 'initialisation ledger (mmol m-2): C N P Si of the MUSE start:       ', inv(1:4)
          write(ulog, '(a,4es14.6)') 'initialisation ledger (mmol m-2): MUSE analytic start (difference):  ', inv(1:4) - tr4
       end if
+#ifdef FABM_BOX_MUSE_FLUFF
+      ! The reply, recording and coupled baseline include migrated live stock.
+      if (fluff_on) inv=inventory_with_fluff()
+#endif
       call MPI_Send([inv, tr4], 11, MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
       !<--- jsasaki 2026-11-22
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call MPI_Send(credits,size(credits),MPI_DOUBLE_PRECISION,0,tag_credit,comm,ierr)
+         call await_commit()
+         call open_outputs()
+         if (.not.have_state) then
+            call save_state(trim(bdir)//'/opening.state')
+            call shadow_file(trim(bdir)//'/opening.shadow',ibox,.true.,next_snap)
+         end if
+      end if
+#endif
       !---> jsasaki 2026-11-23: bed_spinup.md 5.1: recording of every message the bed receives (stream, float64): a
       ! header [len_init, len_step, nmap, ndep, hdr(1:3)], the init message, then per event [tag, v(1:len_step)]
       if (rec_forcing) then
          open(newunit=urec, file=trim(bdir)//'/forcing.bin', access='stream', form='unformatted', status='new', iostat=ios)
          if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/forcing.bin')
-         write(urec) real([len_init(), len_step(), nmap, ndep, hdr(1), hdr(2), hdr(3)], rk), v
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) then
+            call init_header(urec,layout,hdr,v,[inv,tr4],credits)
+         else
+#endif
+            write(urec) real([len_init(), len_step(), nmap, ndep, hdr(1), hdr(2), hdr(3)], rk), v
+#ifdef FABM_BOX_MUSE_FLUFF
+         end if
+#endif
       end if
       bur_prev = species_elements(bur_acc)
       !<--- jsasaki 2026-11-23
@@ -277,13 +381,40 @@ contains
       done = .false.
       do while (.not. done)
          call MPI_Probe(0, MPI_ANY_TAG, comm, st, ierr)
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on.and.st(MPI_TAG)==tag_sequence) then
+            call MPI_Recv(seq,1,MPI_INTEGER,0,tag_sequence,comm,st,ierr)
+            call require_fl(seq==sequence+1,'sequence gap')
+            sequence=seq
+            call MPI_Probe(0,tag_step,comm,st,ierr)
+         else if (fluff_on.and.st(MPI_TAG)==tag_step) then
+            call require_fl(.false.,'missing sequence')
+         end if
+#endif
          select case (st(MPI_TAG))
          case (tag_step)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_step, comm, st, ierr)
-            if (rec_forcing) write(urec) real(tag_step, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               call check_request(v,dt_bed)
+               before=layer%total
+               stock0=layer%stock
+               wet0=layer%wet
+               hold_segment=v(3)==0
+            else
+#endif
+               if (rec_forcing) write(urec) real(tag_step, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
+#ifdef FABM_BOX_MUSE_FLUFF
+            end if
+#endif
             tsec = v(1); dtd = v(2) / 86400._rk; t0d = tsec / 86400._rk
             rec_d = v(8 + nmap + ndep) / 86400._rk   ! jsasaki 2026-11-22: review r2 #7
             ! jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock (mmol m-2) is kept when the water height changes
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               if (hold_segment) goto 210
+            end if
+#endif
             hw_old = hw
             call set_water_height(v(3))
             w(iFe2) = w(iFe2) * hw_old / hw
@@ -327,6 +458,9 @@ contains
                ores(m) = max(ores(m), 0._rk)
                c(1, kres(m)) = c(1, kres(m)) - ores(m) / dz(1)
             end do
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) call stage_offers(v)
+#endif
             call advance(t0d, dtd, .false.)
 #ifdef MUSE_DOM_CNP
             ! In carbon-only mode each temporary slot started empty. Transfer its
@@ -340,12 +474,18 @@ contains
             if (remove_n2) then
                n2_out = n2_out + w(iN2) * hw; w(iN2) = 0._rk
             end if
+#ifdef FABM_BOX_MUSE_FLUFF
+210         continue
+#endif
             istep_now = istep_now + 1
             t_d = t0d + dtd
             ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): the given POC is held after every bed step
             if (len_trim(bed_hold_dir) > 0) call hold_apply('step')
             !---> jsasaki 2026-11-23: bed_spinup.md 5.3: a bed state snapshot every bed_snap_days days (save_state only:
             ! output, the state is not changed); the first at bed_snap_days after the first step's start
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (.not.fluff_on) call snapshot()
+#else
             if (bed_snap_days > 0._rk) then
                if (next_snap < 0._rk) next_snap = t0d + bed_snap_days
                if (t_d >= next_snap - 1e-6_rk * dtd) then
@@ -359,6 +499,7 @@ contains
                   end do
                end if
             end if
+#endif
             !<--- jsasaki 2026-11-23
             inv = inventories()
             r(1:nmap) = w(ksp(1:nmap))
@@ -391,18 +532,51 @@ contains
             bur_prev = bur_now
             !<--- jsasaki 2026-11-23
             res_tot(1:nres) = res_tot(1:nres) + ores(1:nres)
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) call make_receipt(v,r,before,stock0,wet0)
+#endif
             call MPI_Send(r, len_reply(), MPI_DOUBLE_PRECISION, 0, tag_reply, comm, ierr)
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               call await_commit()
+               accepted_s=v(1)+v(2)
+               if (rec_forcing) call event(urec,tag_step,v,r)
+               call snapshot()
+            end if
+#endif
          case (tag_out)
+            ! The host also sends tag_out for the last short interval of a
+            ! completed window. A checkpoint-only tag_fin leaves it open.
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_out, comm, st, ierr)
-            if (rec_forcing) write(urec) real(tag_out, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               call require_fl(v(1)==accepted_s.and.all(v(2:)==0),'output clock')
+               if (rec_forcing) call event(urec,tag_out,v)
+            else
+#endif
+               if (rec_forcing) write(urec) real(tag_out, rk), v   ! jsasaki 2026-11-23: bed_spinup.md 5.1
+#ifdef FABM_BOX_MUSE_FLUFF
+            end if
+#endif
             if (t_d > t_out_last) then
                call write_flux(t_d, .false.)
                call write_coupling(t_d)   ! jsasaki 2026-11-22: review r1 #9
             end if
          case (tag_fin)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_fin, comm, st, ierr)
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) call require_fl(v(1)==1 .and.all(v(2:)==0),'invalid tag_fin')
+#endif
             if (rec_forcing) then   ! jsasaki 2026-11-23: bed_spinup.md 5.1 (newunit units are negative)
-               write(urec) real(tag_fin, rk), v
+#ifdef FABM_BOX_MUSE_FLUFF
+               if (fluff_on) then
+                  call event(urec,tag_fin,v)
+               else
+#endif
+                  write(urec) real(tag_fin, rk), v
+#ifdef FABM_BOX_MUSE_FLUFF
+               end if
+#endif
                close(urec)
             end if
             if (v(1) > 0.5_rk .and. len_trim(state_out) > 0) then
@@ -412,10 +586,18 @@ contains
                write(ulog, '(a)') 'state saved: '//trim(sfile)
                !---> jsasaki 2026-11-22: review r1 #8: the shadow Fe2 stock is saved with the bed (mmol m-2)
                write(sfile, '(a,"/box_",i3.3,".shadow")') trim(state_out), ibox
+#ifdef FABM_BOX_MUSE_FLUFF
+               if (fluff_on) then
+                  call shadow_file(sfile,ibox,.true.,next_snap)
+               else
+#endif
                open(newunit=u, file=trim(sfile), status='new', action='write', iostat=ios)
                if (ios /= 0) call die('box_muse server: cannot create '//trim(sfile))
                write(u, '(es25.17)') w(iFe2) * hw
                close(u)
+#ifdef FABM_BOX_MUSE_FLUFF
+               end if
+#endif
                !<--- jsasaki 2026-11-22
             end if
             write(ulog, '(a,4es14.6)') 'shadow water totals (mmol m-2): N2 removed (N), SO4 supplied (S), Ca supplied, '// &
@@ -433,6 +615,9 @@ contains
          ! into <state_out>/save_<label>/ (label = nint(v(1))); the run continues; no reply
          case (tag_save)
             call MPI_Recv(v, len_step(), MPI_DOUBLE_PRECISION, 0, tag_save, comm, st, ierr)
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) call require_fl(v(1)==sequence.and.sequence<=999999 .and.all(v(2:)==0),'invalid tag_save')
+#endif
             if (len_trim(state_out) == 0) call die('box_muse server: tag_save needs state_out')
             ! jsasaki 2026-11-24: bed_spinup.md 5.3 option (b): at a cycle end (label < 1000) the POC is reset to the
             ! given profiles before the save, so the next cycle and the save hold the given POC
@@ -443,16 +628,79 @@ contains
             write(sfile, '(a,"/box_",i3.3,".state")') trim(bdir), ibox
             call save_state(trim(sfile))
             write(sfile, '(a,"/box_",i3.3,".shadow")') trim(bdir), ibox
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               call shadow_file(sfile,ibox,.true.,next_snap)
+            else
+#endif
             open(newunit=u, file=trim(sfile), status='new', action='write', iostat=ios)
             if (ios /= 0) call die('box_muse server: cannot create '//trim(sfile))
             write(u, '(es25.17)') w(iFe2) * hw
             close(u)
+#ifdef FABM_BOX_MUSE_FLUFF
+            end if
+#endif
+#ifdef FABM_BOX_MUSE_FLUFF
+            if (fluff_on) then
+               if (rec_forcing) call event(urec,tag_save,v)
+               call MPI_Send([1._rk],1,MPI_DOUBLE_PRECISION,0,tag_reply,comm,ierr)
+            end if
+#endif
             write(ulog, '(a,f14.6,a)') 'state saved at t = ', t_d, ' d: '//trim(bdir)
          !<--- jsasaki 2026-11-23
          case default
             call die('box_muse server: unknown message tag')
          end select
       end do
+#ifdef FABM_BOX_MUSE_FLUFF
+   contains
+      subroutine open_outputs()
+         open(newunit=uflux, file=trim(bdir)//'/flux.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
+         if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/flux.csv')
+         call write_flux_header()
+         ! A first flux row also advances all native interval baselines.
+         if (.not.continuing) then
+            acc = 0._rk; acc_last = 0._rk; t_d = 0._rk; t_out_last = 0._rk
+            so4_acc_prev = 0._rk
+            call write_flux(t_d, .true.)
+         end if
+         if (fluff_on) call native_headers()
+         !---> jsasaki 2026-11-22: review r1 #9: flux.csv holds MUSE's sediment-interface fluxes and the end-of-bed-step
+         ! state; the coupling's own transfers (shadow water, Fe2 oxidation in the water, resuspension) are in coupling.csv
+         open(newunit=ucpl, file=trim(bdir)//'/coupling.csv', status='new', iostat=ios)   ! jsasaki 2026-11-22: r3 #1
+         if (ios /= 0) call die('box_muse server: cannot create '//trim(bdir)//'/coupling.csv')
+         ucpl_g = ucpl
+         write(ucpl, '(a)', advance='no') 'time_d,hw_m,N2_removed_N,SO4_supplied_S,Ca_supplied,Fe2_to_Fe3,Fe2ox_O2_debit,'// &
+            'Fe2ox_TA_debit,shadow_Fe2'
+         do m = 1, nres
+            write(ucpl, '(a)', advance='no') ',resusp_'//trim(res_species(m))
+         end do
+         ! jsasaki 2026-11-22: review r2 #7 #8: the forcing record and the exchange of every mapped species; no comment in
+         ! the header (units and conventions: box-ersem/docs/muse_ersem_box.md section 3)
+         write(ucpl, '(a)', advance='no') ',forcing_record_d'
+         do m = 1, nmap
+            write(ucpl, '(a)', advance='no') ',exch_'//trim(map_species(m))
+         end do
+         write(ucpl, '(a)') ''
+         if (.not.continuing) call write_coupling(t_d)
+         !<--- jsasaki 2026-11-22
+      end subroutine
+      subroutine snapshot()
+         if (bed_snap_days > 0._rk) then
+            if (.not.fluff_on.and.next_snap < 0._rk) next_snap = t0d + bed_snap_days
+            if (t_d >= next_snap - 1e-6_rk * dtd) then
+               write(snapdir, '(a,"/box_",i3.3,"/snap")') trim(cfg_out_dir), ibox
+               call execute_command_line('mkdir -p "'//trim(snapdir)//'"', exitstat=ios)
+               if (ios /= 0) call die('box_muse server: cannot create '//trim(snapdir))
+               write(sfile, '(a,"/snap_",f0.4,".state")') trim(snapdir), t_d
+               call save_state(trim(adjustl(sfile)))
+               do while (next_snap <= t_d + 1e-6_rk * dtd)
+                  next_snap = next_snap + bed_snap_days
+               end do
+            end if
+         end if
+      end subroutine
+#endif
    end subroutine
 
    ! jsasaki 2026-11-23: new routine (bed_spinup.md 4.2-4.3): the per-box bed configuration <bed_box_dir>/box_NNN.cfg,
@@ -580,6 +828,10 @@ contains
    subroutine write_coupling(td)
       real(rk), intent(in) :: td
       integer :: m
+#ifdef FABM_BOX_MUSE_FLUFF
+      real(rk) :: exchange(nspec)
+      if (fluff_on) exchange=accepted_exchange()
+#endif
       write(ucpl_g, '(f12.6,8(",",es16.8e3))', advance='no') td, hw, n2_out, so4_in, ca_in, fe_back, feox_o2, feox_ta, &
          w(iFe2) * hw
       do m = 1, nres
@@ -589,6 +841,12 @@ contains
       ! every mapped species into the water (mmol m-2; O2 and TA without the Fe2-oxidation debits above)
       write(ucpl_g, '(",",f12.6)', advance='no') rec_d
       do m = 1, nmap
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on) then
+            write(ucpl_g, '(",",es16.8e3)', advance='no') exchange(ksp(m))
+            cycle
+         end if
+#endif
 #ifdef MUSE_DOM_CNP
          write(ucpl_g, '(",",es16.8e3)', advance='no') mapped_exchange(ksp(m))
 #else

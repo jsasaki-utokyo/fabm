@@ -57,6 +57,9 @@ contains
    end function
 
    subroutine open_operator(path, exchange_path)
+#ifdef FABM_BOX_MUSE_FLUFF
+      use box_muse_cfg, only: fluff_on,particle_cfg
+#endif
       character(len=*), intent(in) :: path, exchange_path
       integer :: l, b, i, ios, nd, dimids(2), ndummy
       integer, allocatable :: itmp(:), lsig(:,:,:)
@@ -71,6 +74,12 @@ contains
       ! 1 MB chunk cache every record read decompressed whole chunks again (~0.3 s per record, 95 % of a year run)
       call check(nf90_open(path, nf90_nowrite, ncid, cache_size=op_cache_bytes, cache_nelems=1009, &
                  cache_preemption=0.75), 'open '//trim(path))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (fluff_on) then
+         call require_unpacked(ncid,[character(8)::'time','box_name','kbot','area','volume','temp','salt','swrad'])
+         if (particle_cfg%erosion=='stress') call require_unpacked(ncid,['taub'])
+      end if
+#endif
       nbox   = dimlen(ncid, 'box')
       nlayer = dimlen(ncid, 'layer')
       nlink  = dimlen(ncid, 'link')
@@ -365,6 +374,9 @@ contains
       integer :: strdim_e, strdim_o, iv_e, iv_o, dimids(2), b
 
       call check(nf90_open(path, nf90_nowrite, id), 'open '//trim(path))
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (muse_uses_excess) call require_unpacked(id,[character(16)::'time','box_name','tau_exc_fluff','coverage'])
+#endif
       if (dimlen(id, 'rec') /= nrec .or. dimlen(id, 'box') /= nbox) &
          call fatal('open_box_sidecar', what//': rec and box must equal the operator''s')
       if (dimlen(id, 'time') /= nrec + 1) call fatal('open_box_sidecar', what//': time must have rec+1 values')

@@ -67,6 +67,10 @@ module box_shared
    real(rk), allocatable :: tau_exc(:)   ! (nbox)
    ! jsasaki 2026-12-12: spring_t57.md 18.11: optional per-box excess bed stress of the settled phytoplankton (Pa), the FABM
    ! horizontal standard variable box_bed_stress_excess; allocated only when &box_run bed_excess_file is given
+#ifdef FABM_BOX_MUSE_FLUFF
+   logical :: muse_uses_excess=.false.
+   integer :: aggregate_count_id=0,count_bottom_id=0
+#endif
    logical :: bed_excess_active = .false.
    real(rk), allocatable, target :: tau_exc_fluff(:)   ! (nbox)
    !<--- jsasaki 2026-11-28
@@ -91,6 +95,29 @@ module box_shared
    character(len=512) :: first_muted_message = ''
 
 contains
+
+#ifdef FABM_BOX_MUSE_FLUFF
+   ! nf90_get_var returns stored values. Check the whole opening file or
+   ! just the fields used from a forcing file before the first raw read.
+   subroutine require_unpacked(ncid,fields)
+      use netcdf
+      integer, intent(in) :: ncid
+      character(*), optional, intent(in) :: fields(:)
+      character(nf90_max_name) :: name
+      integer :: id,nvars
+      if (nf90_inquire(ncid,nvariables=nvars)/=nf90_noerr) call fatal('require_unpacked','cannot list variables')
+      do id=1,nvars
+         if (nf90_inquire_variable(ncid,id,name=name)/=nf90_noerr) call fatal('require_unpacked','unknown field')
+         if (present(fields)) then
+            if (.not.any(fields==name)) cycle
+         end if
+         if (nf90_inquire_attribute(ncid,id,'scale_factor')/=nf90_enotatt) &
+            call fatal('require_unpacked',trim(name)//' must have no scale_factor')
+         if (nf90_inquire_attribute(ncid,id,'add_offset')/=nf90_enotatt) &
+            call fatal('require_unpacked',trim(name)//' must have no add_offset')
+      end do
+   end subroutine
+#endif
 
    subroutine box_driver_fatal_error(self, location, message)
       class (type_box_driver), intent(inout) :: self
