@@ -4,6 +4,9 @@ module box_output
 
    use netcdf
    use box_shared
+#ifdef FABM_BOX_MUSE_FLUFF
+   use box_muse_cfg, only: fluff_on, ndep, pairs
+#endif
    use box_fabm, only: model, n_int, n_bt, n_sf, numc, ncq, cc, cq_names, cq_units, &
                        led_n, led_hz_n, led_face_n, harv_n, led_name, led_hz_name, led_face_name, harv_name, led_units, &
                        led_hz_units, led_face_units, harv_units, led_cum, led_hz_cum, led_face_cum, harv_cum   ! jsasaki 2026-11-28: aggregation_sinking.md 5.2
@@ -166,6 +169,15 @@ contains
          call def_var('ledger_harvest_'//trim(harv_name(j)), d2, trim(harv_units(j)), &
                       'cumulative amount harvested from the receiver '//trim(harv_name(j))//' by the bed steps (per box area)', &
                       v_harv(j))
+#ifdef FABM_BOX_MUSE_FLUFF
+         if (fluff_on.and.j>ndep) then
+            associate (p=>pairs(j-ndep))
+               call check(nf90_put_att(ncid,v_harv(j),'mobile',trim(p%mobile)),'harvest mobile')
+               call check(nf90_put_att(ncid,v_harv(j),'fluff_slot',p%slot),'harvest slot')
+               call check(nf90_put_att(ncid,v_harv(j),'to_native',p%scale),'harvest scale')
+            end associate
+         end if
+#endif
       end do
       !<--- jsasaki 2026-11-28
       !---> jsasaki 2026-11-22: review r1 #11: per-box budget terms; the units are built in a variable (the

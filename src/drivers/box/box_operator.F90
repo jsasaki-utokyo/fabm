@@ -22,6 +22,9 @@ module box_operator
    public open_ero
    ! jsasaki 2026-12-12: spring_t57.md 18.11: optional bed excess file of the settled phytoplankton (ERSEM phyto_bed)
    integer :: ncid_f = -1, id_fex = -1
+#ifdef FABM_BOX_MUSE_FLUFF
+   real(rk) :: excess_fill
+#endif
    public open_bed_excess
    integer :: id_vol, id_qab, id_qba, id_wup, id_wdn, id_kc, id_qriv, id_qpe, id_temp, id_salt, id_rho
    integer :: id_swrad, id_wind, id_taub, id_tair, id_pair, id_hx = -1
@@ -349,6 +352,9 @@ contains
       character(len=*), intent(in) :: path
       call open_box_sidecar(path, 'bed excess file', ncid_f)
       id_fex = varid(ncid_f, 'tau_exc_fluff')
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (muse_uses_excess) call check_fluff_excess(path)
+#endif
       allocate(tau_exc_fluff(nbox))
       tau_exc_fluff = 0.0_rk
       bed_excess_active = .true.
@@ -356,11 +362,52 @@ contains
       call logmsg('bed excess stress of the settled phytoplankton from '//trim(path))
    end subroutine open_bed_excess
 
+#ifdef FABM_BOX_MUSE_FLUFF
+   subroutine check_fluff_excess(path)
+      use box_muse_cfg, only: particle_cfg
+      use box_fluff_protocol, only: excess_sha,sha256,startup_records
+      character(*), intent(in) :: path
+      character(32) :: units
+      integer :: nd,ids(2),box,rec,status,n
+      real(rk) :: threshold
+      if (sha256(path)/=excess_sha) call fatal('open_bed_excess','file changed after preflight')
+      call check(nf90_inq_dimid(ncid_f,'box',box),'stress box')
+      call check(nf90_inq_dimid(ncid_f,'rec',rec),'stress rec')
+      call check(nf90_inquire_variable(ncid_f,id_fex,ndims=nd),'stress rank')
+      if (nd/=2) call fatal('open_bed_excess','stress must have two dimensions')
+      call check(nf90_inquire_variable(ncid_f,id_fex,dimids=ids),'stress axes')
+      if (any(ids/=[box,rec])) call fatal('open_bed_excess','expected tau_exc_fluff(rec,box)')
+      call check(nf90_get_att(ncid_f,id_fex,'units',units),'stress units')
+      call check(nf90_inquire_attribute(ncid_f,nf90_global,'tau_ce_fluff',len=n),'threshold length')
+      if (n/=1) call fatal('open_bed_excess','expected scalar tau_ce_fluff')
+      call check(nf90_get_att(ncid_f,nf90_global,'tau_ce_fluff',threshold),'threshold')
+      if (units/='Pa'.or..not.(abs(threshold-particle_cfg%threshold)<=1.e-12_rk)) &
+         call fatal('open_bed_excess','stress units or threshold')
+      status=nf90_get_att(ncid_f,id_fex,'_FillValue',excess_fill)
+      if (status==nf90_enotatt) then
+         excess_fill=nf90_fill_double
+      else
+         call check(status,'stress fill')
+      end if
+      if (startup_records<0.or.startup_records>=nrec) call fatal('open_bed_excess','stress coverage')
+   end subroutine
+#endif
+
    subroutine load_bed_excess(r)
+#ifdef FABM_BOX_MUSE_FLUFF
+      use box_fluff_protocol, only: startup_records
+#endif
       integer, intent(in) :: r
       call check(nf90_get_var(ncid_f, id_fex, tau_exc_fluff, start=(/1, r/), count=(/nbox, 1/)), 'tau_exc_fluff')
       if (.not. all(tau_exc_fluff >= 0.0_rk .and. tau_exc_fluff <= huge(1.0_rk))) &
          call fatal('load_bed_excess', 'tau_exc_fluff must be finite and >= 0')
+#ifdef FABM_BOX_MUSE_FLUFF
+      if (muse_uses_excess) then
+         if (any(tau_exc_fluff==excess_fill.or.tau_exc_fluff>=1.e30_rk)) &
+            call fatal('load_bed_excess','filled stress')
+         if (r<=startup_records.and.any(tau_exc_fluff/=0)) call fatal('load_bed_excess','invalid startup stress')
+      end if
+#endif
    end subroutine load_bed_excess
 
    ! a per-box sidecar on the operator's record clock: rec and box as the operator, time with rec+1 boundaries bit equal

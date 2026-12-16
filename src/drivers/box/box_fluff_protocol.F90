@@ -14,6 +14,8 @@ module box_fluff_protocol
    integer, public :: sequence=0, ownership=0
    real(mrk), public :: origin=0, accepted_s=0
    character(64), public :: context_key, ic_key, host_key
+   character(64), public :: excess_sha
+   integer, public :: startup_records=0
    character(128), allocatable, public :: box_identity(:)
    real(mrk), public :: window_start,window_stop,window_dt,window_end
    real(mrk), allocatable, public :: record_times(:)
@@ -96,6 +98,7 @@ contains
       end do
       allocate(record_times(nt))
       read(u,*) record_times
+      if (particle_cfg%erosion=='excess') read(u,*) excess_sha,startup_records
       close(u,status='delete')
       call fluff_validate_water(particle_cfg%law,water_yaml)
       ownership=merge(2,merge(1,0,state_in/=''),continuing)

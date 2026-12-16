@@ -135,7 +135,8 @@ def verify_seed(seed, names, width):
         expected.remove(filename)
         if ext == "state":
             with (seed/filename).open() as f:
-                require("FLUFF2" not in f.readline() and int(f.readline().split()[1]) == width, "legacy bed layout")
+                require("FLUFF" not in f.readline() and int(f.readline().split()[1]) == width
+                        and "FLUFF" not in f.read(), "legacy bed layout")
     require(not expected, "incomplete seed")
     return sha(manifest)
 
@@ -226,6 +227,42 @@ def window_clock(host, bed, times, units):
     return start, stop, end
 
 
+def check_excess(stress, op, names, threshold, receipt):
+    require_unpacked(stress, {"time", "tau_exc_fluff", "coverage"} & stress.variables.keys())
+    t, tau = stress["time"], stress["tau_exc_fluff"]
+    require(t.dimensions == op["time"].dimensions and t.units == op["time"].units
+            and not np.ma.is_masked(t[:]) and np.array_equal(t[:], op["time"][:])
+            and stress["box_name"].dimensions == op["box_name"].dimensions and box_names(stress) == names,
+            "stress clock or order")
+    require(tau.dimensions == ("rec", "box") and tau.shape == (len(t)-1, len(names))
+            and tau.units == "Pa" and np.ndim(stress.tau_ce_fluff) == 0
+            and abs(float(stress.tau_ce_fluff)-float(threshold)) <= 1.e-12, "stress metadata")
+    a = tau[:]
+    require(not np.ma.is_masked(a) and np.isfinite(a).all() and np.all((a >= 0) & (a < 1.e30)),
+            "invalid stress")
+    digest = sha(stress.filepath())
+    skipped = 0
+    if "coverage" in stress.variables:
+        mask = stress["coverage"]
+        require(mask.dimensions == tau.dimensions and not np.ma.is_masked(mask[:])
+                and np.all(mask[:] == 1), "stress gap")
+    else:
+        # Archived forcing predates the coverage variable. Only a verified
+        # contiguous startup exclusion may precede the fully covered suffix.
+        proof = json.loads(receipt.read_text())
+        skipped = proof["startup_records"]
+        require(proof["sidecar_sha256"] == digest and proof["operator_sha256"] == sha(op.filepath())
+                and proof["reason"] == "first day of current ledger" and skipped == 11
+                and proof["right_end_seconds"] == t[1:].tolist()
+                and proof["covered"] == [0]*skipped + [1]*(len(a)-skipped)
+                and len(a) > skipped and np.all(np.diff(t[:]) == 3600)
+                and np.all(a[:skipped] == 0)
+                and stress.coverage == (f"{len(a)-skipped} of {len(a)} operator records from the stress hours; "
+                                        "the rest are 0 (including the first 1.0 d of the stress record, "
+                                        "the start transient)"), "invalid stress coverage receipt")
+    return digest, skipped
+
+
 def preflight(request, muse, ersem, box, config):
     subprocess.run([sys.executable, "-B", str(muse/"drivers/fluff_laws.py"), str(ersem)], check=True)
     api = runpy.run_path(str(muse/"drivers/fluff_water.py"))
@@ -258,18 +295,7 @@ def preflight(request, muse, ersem, box, config):
         require(np.isfinite(dt) and dt > 0, "invalid dt_bio")
         if side:
             with netCDF4.Dataset(side) as stress:
-                require_unpacked(stress, {"time", "tau_exc_fluff", "coverage"} & stress.variables.keys())
-                require(box_names(stress) == names and stress["time"].units == ds["time"].units and
-                        np.array_equal(stress["time"][:], ds["time"][:]), "stress clock or order")
-                tau = stress["tau_exc_fluff"]
-                require(tau.dimensions == ("rec", "box") and tau.units == "Pa" and
-                        abs(float(stress.tau_ce_fluff)-float(threshold)) <= 1.e-12, "stress metadata")
-                a = tau[:]
-                require(not np.ma.is_masked(a) and np.isfinite(a).all() and np.all((a >= 0) & (a < 1.e30)),
-                        "invalid stress")
-                if "coverage" in stress.variables:
-                    mask = stress["coverage"][:]
-                    require(mask.shape == a.shape and not np.ma.is_masked(mask) and np.all(mask == 1), "stress gap")
+                side_key, skipped = check_excess(stress, ds, names, threshold, config.parent/"coverage.json")
     record = config.parent/setting(bed, "water_file", "water_particles.nml")
     files = [water, record, op, side, *(setting(host, k) for k in ("exchange_file", "bc_file", "shear_file"))]
     stable = [normalized(host, ("start", "stop", "output_file", "budget_file", "init_file", "benthic_config")),
@@ -298,10 +324,14 @@ def preflight(request, muse, ersem, box, config):
             mode = "" if setting(bed, "bed_box_dir") else setting(bed, "om_init").rstrip()
             check_constructor(ic, setting(bed, "bed_init_file"), len(names), mode)
     key = hashlib.sha256(" ".join([ic_key, *receipt]).encode()).hexdigest()
+    if side:
+        require(sha(side) == side_key, "stress changed during preflight")
     with request.open("w") as out:
         print(common, ic_key, key, len(names), start, stop, dt, len(times), end, file=out)
         print(water, *names, sep="\n", file=out)
         np.savetxt(out, times, fmt="%.17g")
+        if side:
+            print(side_key, skipped, file=out)
 
 
 if __name__ == "__main__":
