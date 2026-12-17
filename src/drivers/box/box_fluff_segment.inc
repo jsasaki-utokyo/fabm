@@ -125,8 +125,11 @@
          write(u) tbud_river,tbud_obc_in,tbud_obc_out,tbud_pe,tbud_vc,tbud_ex
          write(u) n_substeps_total,n_pieces_total,n_retries_total,max_substeps_used,max_volume_drift,nvol_checks
          write(u) n_rhs_evals,n_euler_fallback,n_substep_events,n_clip_events,n_invalid,n_nonfinite,max_depth,smallest_dt
-         write(u) 'BUDGET03',nbs,output_phase
+         write(u) 'BUDGET04',nbs,output_phase
          if (nbs>0) write(u) interval_start,interval_mass,bacc,vdt
+         ! Finite differences in compute_weights round differently at each restart.
+         ! Keep the original coefficients for budgets and the bed acceptance test.
+         write(u) w_int,w_bt,w_sf
          write(u) 'COMMIT'
       else
          read(u) mass_start,bud_total0,bud,tr_change,sk_change,bio_change
@@ -136,7 +139,7 @@
          read(u) n_rhs_evals,n_euler_fallback,n_substep_events,n_clip_events,n_invalid,n_nonfinite,max_depth,smallest_dt
          read(u,iostat=ios) format_id,width,output_phase
          if (ios/=0) call fatal('checkpoint','missing interval budget')
-         if (format_id/='BUDGET03'.or.width/=nbs.or.output_phase/=mod(steps_before,nout)) &
+         if (format_id/='BUDGET04'.or.width/=nbs.or.output_phase/=mod(steps_before,nout)) &
             call fatal('checkpoint','incompatible interval budget')
          if (nbs>0) then
             read(u) interval_start,interval_mass
@@ -149,6 +152,10 @@
             if (.not.all(ieee_is_finite(bacc)).or..not.all(ieee_is_finite(vdt)).or.any(vdt<0)) &
                call fatal('checkpoint','invalid interval accumulators')
          end if
+         read(u,iostat=ios) w_int,w_bt,w_sf
+         if (ios/=0) call fatal('checkpoint','missing conserved quantity weights')
+         if (.not.all(ieee_is_finite(w_int)).or..not.all(ieee_is_finite(w_bt)).or..not.all(ieee_is_finite(w_sf))) &
+            call fatal('checkpoint','invalid conserved quantity weights')
          read(u) mark
          if (mark/='COMMIT') call fatal('checkpoint','incomplete host checkpoint')
       end if
