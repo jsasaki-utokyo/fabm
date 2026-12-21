@@ -235,16 +235,14 @@
       start_layer%cfg=layer%cfg
       start_layer%stock=stock0
       trial%stock=layer%stock
-      ! Only the operands of the native electron equation are needed.
+      ! Long-running counters lose low bits of small accepted transfers.
+      ! Check the local sum, but keep the original rounding of every host reply.
+      trial%flux=layer%accepted
+      call require_fl(fluff_electron_ok(start_layer,trial),'accepted fluff electron balance')
       associate(f=>trial%flux,a=>layer%total)
          f%harvest=a%harvest-before%harvest
          f%erosion=a%erosion-before%erosion
          f%water=a%water-before%water
-         f%ox=a%ox-before%ox
-         f%bed=a%bed-before%bed
-         f%pore=a%pore-before%pore
-         f%mpb=a%mpb-before%mpb
-         call require_fl(fluff_electron_ok(start_layer,trial),'accepted fluff electron balance')
          eroded=0
          do j=1,nfl
             eroded(:,carrier(j))=eroded(:,carrier(j))+f%erosion(:,j)

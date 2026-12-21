@@ -397,6 +397,7 @@ contains
 #ifdef FABM_BOX_MUSE_FLUFF
             if (fluff_on) then
                call check_request(v,dt_bed)
+               layer%accepted=fluff_flux()
                before=layer%total
                stock0=layer%stock
                wet0=layer%wet
